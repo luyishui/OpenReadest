@@ -134,6 +134,7 @@ const Dropdown: React.FC<DropdownProps> = ({
         className={clsx('dropdown flex flex-col', className)}
       >
         <button
+          type='button'
           aria-haspopup='menu'
           aria-expanded={isOpen}
           aria-label={label}

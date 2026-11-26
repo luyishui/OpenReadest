@@ -127,6 +127,7 @@ const MenuItem: React.FC<MenuItemProps> = ({
   return (
     <div className='flex'>
       <button
+        type='button'
         role={disabled ? 'none' : 'menuitem'}
         aria-label={
           toggled !== undefined ? `${label} - ${toggled ? _('ON') : _('OFF')}` : undefined

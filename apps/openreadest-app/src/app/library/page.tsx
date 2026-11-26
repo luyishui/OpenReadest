@@ -9,7 +9,9 @@ import { OverlayScrollbarsComponent, OverlayScrollbarsComponentRef } from 'overl
 import 'overlayscrollbars/overlayscrollbars.css';
 
 import { Book } from '@/types/book';
+import { OPDSCatalog } from '@/types/opds';
 import { AppService, DeleteAction } from '@/types/system';
+import { BookSourceRecord } from '@/services/bookSources/types';
 import { navigateToLibrary, navigateToReader } from '@/utils/nav';
 import { formatAuthors, formatTitle, getPrimaryLanguage, listFormater } from '@/utils/book';
 import { eventDispatcher } from '@/utils/event';
@@ -63,6 +65,7 @@ import { getBreadcrumbs } from './utils/libraryUtils';
 import Spinner from '@/components/Spinner';
 import LibraryHeader from './components/LibraryHeader';
 import Bookshelf from './components/Bookshelf';
+import OnlineSourceView from './components/OnlineSourceView';
 import useShortcuts from '@/hooks/useShortcuts';
 import DropIndicator from '@/components/DropIndicator';
 import SettingsDialog from '@/components/settings/SettingsDialog';
@@ -80,6 +83,11 @@ const LEGACY_DATA_PROMPT_SESSION_KEY = 'openreadest:legacy-data-prompted';
 
 // Shared empty result so cards keep a stable prop while stats are off or loading.
 const NO_MEDIANS: ReadonlyMap<string, number> = new Map();
+
+// Stable empty collections for absent settings fields: inline `?? []` literals
+// would be new arrays on every render and restart the online search effect.
+const EMPTY_OPDS_CATALOGS: OPDSCatalog[] = [];
+const EMPTY_BOOK_SOURCES: BookSourceRecord[] = [];
 
 const LibraryPageWithSearchParams = () => {
   const searchParams = useSearchParams();
@@ -115,6 +123,9 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
   const [showCatalogManager, setShowCatalogManager] = useState(
     searchParams?.get('opds') === 'true',
   );
+  const searchMode = searchParams?.get('mode') === 'online' ? 'online' : 'shelf';
+  const [onlineQuery, setOnlineQuery] = useState('');
+  const [onlineSearchNonce, setOnlineSearchNonce] = useState(0);
   const [loading, setLoading] = useState(false);
   const [libraryLoaded, setLibraryLoaded] = useState(false);
   const [isSelectMode, setIsSelectMode] = useState(false);
@@ -127,6 +138,7 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
   }>({});
   const [pendingNavigationBookIds, setPendingNavigationBookIds] = useState<string[] | null>(null);
   const isInitiating = useRef(false);
+  const settingsLoadedRef = useRef(false);
 
   const iconSize = useResponsiveSize(18);
   const viewSettings = settings.globalViewSettings;
@@ -413,6 +425,29 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     setShowCatalogManager(true);
   };
 
+  const handleOnlineSearch = useCallback((query: string) => {
+    setOnlineQuery(query);
+    // Enter on the same query must trigger a retry, not be swallowed by React's
+    // same-value state bailout.
+    setOnlineSearchNonce((nonce) => nonce + 1);
+  }, []);
+
+  const handleModeChange = (nextMode: 'shelf' | 'online') => {
+    const params = new URLSearchParams(searchParams?.toString());
+    if (nextMode === 'online') {
+      params.set('mode', 'online');
+      // Group breadcrumbs and multi-select belong to the shelf view only.
+      params.delete('group');
+      setCurrentGroupPath('');
+      setIsSelectMode(false);
+    } else {
+      params.delete('mode');
+    }
+    params.delete('q');
+    setOnlineQuery('');
+    navigateToLibrary(router, `${params.toString()}`);
+  };
+
   const handleDismissOPDSDialog = () => {
     setShowCatalogManager(false);
     const params = new URLSearchParams(searchParams?.toString());
@@ -437,7 +472,13 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     const loadingTimeout = setTimeout(() => setLoading(true), 300);
     const initLibrary = async () => {
       const appService = await envConfig.getAppService();
-      const settings = await appService.loadSettings();
+      // After the first load, settings are already in the store. Re-reading the
+      // file on every URL query change can race with an in-flight
+      // saveSysSettings() and overwrite a just-saved source list with stale data.
+      const settings = settingsLoadedRef.current
+        ? useSettingsStore.getState().settings
+        : await appService.loadSettings();
+      settingsLoadedRef.current = true;
       setSettings(settings);
 
       // Reuse the library from the store when we return from the reader
@@ -846,6 +887,13 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
         aria-label={_('Library Header')}
       >
         <LibraryHeader
+          mode={searchMode}
+          onlineSourceCount={
+            (settings.opdsCatalogs?.filter((catalog) => !catalog.disabled).length ?? 0) +
+            (settings.bookSources?.filter((source) => source.enabled).length ?? 0)
+          }
+          onModeChange={handleModeChange}
+          onOnlineSearch={handleOnlineSearch}
           isSelectMode={isSelectMode}
           isSelectAll={isSelectAll}
           onImportBooksFromFiles={handleImportBooksFromFiles}
@@ -871,7 +919,7 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
           <Spinner loading />
         </div>
       )}
-      {currentGroupPath && (
+      {searchMode !== 'online' && currentGroupPath && (
         <div
           className={`transition-all duration-300 ease-in-out ${
             currentGroupPath ? 'opacity-100' : 'max-h-0 opacity-0'
@@ -905,7 +953,17 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
           </div>
         </div>
       )}
-      {showBookshelf &&
+      {searchMode === 'online' ? (
+        <OnlineSourceView
+          query={onlineQuery}
+          catalogs={settings.opdsCatalogs ?? EMPTY_OPDS_CATALOGS}
+          bookSources={settings.bookSources ?? EMPTY_BOOK_SOURCES}
+          searchNonce={onlineSearchNonce}
+          onRetrySearch={() => setOnlineSearchNonce((nonce) => nonce + 1)}
+          onManageSources={handleShowOPDSDialog}
+        />
+      ) : (
+        showBookshelf &&
         (libraryBooks.some((book) => !book.deletedAt) ? (
           <OverlayScrollbarsComponent
             defer
@@ -966,7 +1024,7 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
               </div>
             </div>
           </div>
-        ))}
+        )))}
       {showDetailsBook && (
         <BookDetailModal
           isOpen={!!showDetailsBook}
@@ -1000,7 +1058,9 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
         />
       )}
       {isSettingsDialogOpen && <SettingsDialog bookKey={''} />}
-      {showCatalogManager && <CatalogDialog onClose={handleDismissOPDSDialog} />}
+      {libraryLoaded && showCatalogManager && (
+        <CatalogDialog onClose={handleDismissOPDSDialog} />
+      )}
       <Toast />
     </div>
   );

@@ -17,9 +17,10 @@ export function CatalogDialog({ onClose }: CatalogDialogProps) {
       title={appService?.isOnlineCatalogsAccessible ? _('Online Library') : _('OPDS Catalogs')}
       onClose={onClose}
       bgClassName={'sm:!bg-black/75'}
-      boxClassName='sm:min-w-[520px] sm:w-3/4 sm:h-[85%] sm:!max-w-screen-sm'
+      boxClassName='sm:!h-[620px] sm:!w-[860px] sm:!max-w-[calc(100vw-3rem)] sm:!max-h-[85vh]'
+      contentClassName='!my-0 min-h-0 !px-0'
     >
-      <div className={clsx('bg-base-100 relative flex flex-col overflow-y-auto pb-4')}>
+      <div className={clsx('bg-base-100 flex h-full min-h-0 flex-col')}>
         <CatalogManager />
       </div>
     </Dialog>

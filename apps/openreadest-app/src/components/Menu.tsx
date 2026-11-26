@@ -7,12 +7,23 @@ interface MenuProps {
   className?: string;
   style?: React.CSSProperties;
   onCancel?: () => void;
+  /** Injected by Dropdown so Escape/back also closes the dropdown itself. */
+  setIsDropdownOpen?: (isOpen: boolean) => void;
 }
 
-const Menu: React.FC<MenuProps> = ({ children, className, style, onCancel }) => {
+const Menu: React.FC<MenuProps> = ({
+  children,
+  className,
+  style,
+  onCancel,
+  setIsDropdownOpen,
+}) => {
   const menuRef = useRef<HTMLDivElement>(null);
 
-  useKeyDownActions({ onCancel, elementRef: menuRef });
+  useKeyDownActions({
+    onCancel: onCancel ?? (() => setIsDropdownOpen?.(false)),
+    elementRef: menuRef,
+  });
 
   useEffect(() => {
     setTimeout(() => {
