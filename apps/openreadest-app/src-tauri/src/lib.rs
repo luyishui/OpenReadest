@@ -34,7 +34,7 @@ use tauri_plugin_native_bridge::{NativeBridgeExt, OpenExternalUrlRequest};
 use tauri_plugin_oauth::start;
 #[cfg(not(target_os = "android"))]
 use tauri_plugin_opener::OpenerExt;
-use transfer_file::{download_file, upload_file};
+use transfer_file::{cancel_transfer, download_file, upload_file};
 
 #[cfg(desktop)]
 fn allow_file_in_scopes(app: &AppHandle, files: Vec<PathBuf>) {
@@ -160,6 +160,7 @@ pub fn run() {
             start_server,
             download_file,
             upload_file,
+            cancel_transfer,
             get_environment_variable,
             get_executable_dir,
             dir_scanner::read_dir,

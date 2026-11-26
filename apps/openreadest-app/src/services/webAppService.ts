@@ -55,7 +55,22 @@ async function openIndexedDB(): Promise<IDBDatabase> {
   });
 }
 
-const indexedDBFileSystem: FileSystem = {
+// 读取 IndexedDB 中保存的原始内容：新数据为 Blob/File，旧数据可能是 ArrayBuffer 或字符串。
+async function readStoredContent(fp: string): Promise<string | ArrayBuffer | Blob> {
+  const db = await openIndexedDB();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction('files', 'readonly');
+    const store = transaction.objectStore('files');
+    const request = store.get(fp);
+    request.onsuccess = () => {
+      if (request.result) resolve(request.result.content);
+      else reject(new Error('File not found: ' + fp));
+    };
+    request.onerror = () => reject(request.error);
+  });
+}
+
+export const indexedDBFileSystem: FileSystem = {
   resolvePath,
   async getPrefix(base: BaseDir) {
     const { basePrefix, fp } = this.resolvePath('', base);
@@ -84,10 +99,18 @@ const indexedDBFileSystem: FileSystem = {
   async openFile(path: string, base: BaseDir, filename?: string) {
     if (isValidURL(path)) {
       return await new RemoteFile(path, filename).open();
-    } else {
-      const content = await this.readFile(path, base, 'binary');
-      return new File([content], filename || path);
     }
+    // 直接返回 IndexedDB 中保存的 Blob/File：不经 readFile('binary') 读成整块
+    // ArrayBuffer 再复制进 File（大 EPUB 内存峰值约两倍文件大小，#8）。
+    // File 以 Blob 为分片构造时只引用底层数据，不复制字节。
+    const { fp } = this.resolvePath(path, base);
+    const content = await readStoredContent(fp);
+    const name = filename || path;
+    if (content instanceof Blob) {
+      if (content instanceof File && content.name === name) return content;
+      return new File([content], name, { type: content.type });
+    }
+    return new File([content], name);
   },
   async copyFile(srcPath: string, dstPath: string, base: BaseDir) {
     const { fp } = this.resolvePath(dstPath, base);
@@ -113,44 +136,24 @@ const indexedDBFileSystem: FileSystem = {
   },
   async readFile(path: string, base: BaseDir, mode: 'text' | 'binary') {
     const { fp } = this.resolvePath(path, base);
-    const db = await openIndexedDB();
-
-    return new Promise<string | ArrayBuffer>((resolve, reject) => {
-      const transaction = db.transaction('files', 'readonly');
-      const store = transaction.objectStore('files');
-      const request = store.get(fp);
-
-      request.onsuccess = async () => {
-        if (request.result) {
-          const content = request.result.content;
-          if (mode === 'text') resolve(content);
-          else {
-            if (content instanceof Blob) {
-              const arrayBuffer = await content.arrayBuffer();
-              resolve(arrayBuffer);
-            } else if (content instanceof ArrayBuffer) {
-              resolve(content);
-            } else if (typeof content === 'string') {
-              resolve(new TextEncoder().encode(content).buffer as ArrayBuffer);
-            } else {
-              reject(new Error('Unsupported content type in IndexedDB'));
-            }
-          }
-        } else {
-          reject(new Error(`File not found: ${fp}`));
-        }
-      };
-
-      request.onerror = () => reject(request.error);
-    });
+    const content = await readStoredContent(fp);
+    if (mode === 'text') {
+      if (typeof content === 'string') return content;
+      const buffer = content instanceof Blob ? await content.arrayBuffer() : content;
+      return new TextDecoder().decode(buffer);
+    }
+    if (content instanceof Blob) return await content.arrayBuffer();
+    if (content instanceof ArrayBuffer) return content;
+    if (typeof content === 'string') {
+      return new TextEncoder().encode(content).buffer as ArrayBuffer;
+    }
+    throw new Error('Unsupported content type in IndexedDB');
   },
   async writeFile(path: string, base: BaseDir, content: string | ArrayBuffer | File) {
     const { fp } = this.resolvePath(path, base);
     const db = await openIndexedDB();
 
-    if (content instanceof File) {
-      content = await content.arrayBuffer();
-    }
+    // File/Blob 原样存入（IndexedDB 支持 Blob），不再读成整块 ArrayBuffer。
     return new Promise<void>((resolve, reject) => {
       const transaction = db.transaction('files', 'readwrite');
       const store = transaction.objectStore('files');

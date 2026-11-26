@@ -15,6 +15,39 @@ export interface ProgressPayload {
 
 export type ProgressHandler = (progress: ProgressPayload) => void;
 
+const nativeTransferIds = new WeakMap<ProgressHandler, number>();
+
+/**
+ * Carries the native (Rust) transfer id on the progress handler for this
+ * transfer. `libs/storage.ts` forwards the handler unchanged to
+ * `tauriUpload`/`tauriDownload`, so it is the only handle that reaches the
+ * `invoke` call; `cancel_transfer` needs the same numeric id.
+ */
+export const bindTransferId = <T extends ProgressHandler>(handler: T, transferId?: number): T => {
+  if (transferId !== undefined) {
+    nativeTransferIds.set(handler, transferId);
+  }
+  return handler;
+};
+
+const randomTransferId = (): number => {
+  const ids = new Uint32Array(1);
+  window.crypto.getRandomValues(ids);
+  return ids[0] ?? 0;
+};
+
+/** Error message produced by `transfer_file::Error::Cancelled` in Rust. */
+export const TRANSFER_CANCELLED_MESSAGE = 'transfer cancelled';
+
+/**
+ * `invoke` rejects with the serialized Rust error (a string, not an `Error`),
+ * and callers further up the stack may re-wrap it, so match on the message.
+ */
+export const isTransferCancelled = (error: unknown): boolean => {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.includes(TRANSFER_CANCELLED_MESSAGE);
+};
+
 export const webUpload = (file: File, uploadUrl: string, onProgress?: ProgressHandler) => {
   return new Promise<void>((resolve, reject) => {
     const startTime = Date.now();
@@ -98,10 +131,12 @@ export const tauriUpload = async (
   progressHandler?: ProgressHandler,
   headers?: Record<string, string>,
   skipSslVerification?: boolean,
+  transferId?: number,
 ): Promise<string> => {
-  const ids = new Uint32Array(1);
-  window.crypto.getRandomValues(ids);
-  const id = ids[0];
+  const id =
+    transferId ??
+    (progressHandler ? nativeTransferIds.get(progressHandler) : undefined) ??
+    randomTransferId();
 
   const onProgress = new Channel<ProgressPayload>();
   if (progressHandler) {
@@ -127,10 +162,12 @@ export const tauriDownload = async (
   body?: string,
   singleThreaded?: boolean,
   skipSslVerification?: boolean,
+  transferId?: number,
 ): Promise<Record<string, string>> => {
-  const ids = new Uint32Array(1);
-  window.crypto.getRandomValues(ids);
-  const id = ids[0];
+  const id =
+    transferId ??
+    (progressHandler ? nativeTransferIds.get(progressHandler) : undefined) ??
+    randomTransferId();
 
   const onProgress = new Channel<ProgressPayload>();
   if (progressHandler) {

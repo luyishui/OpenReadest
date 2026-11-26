@@ -2,11 +2,28 @@ import { Book } from '@/types/book';
 import { AppService } from '@/types/system';
 import { useTransferStore, TransferItem } from '@/store/transferStore';
 import { TranslationFunc } from '@/hooks/useTranslation';
-import { ProgressPayload } from '@/utils/transfer';
+import { ProgressHandler, ProgressPayload, isTransferCancelled } from '@/utils/transfer';
 import { eventDispatcher } from '@/utils/event';
+import { invoke } from '@tauri-apps/api/core';
+import { isTauriAppPlatform } from '@/services/environment';
 
 const TRANSFER_QUEUE_KEY = 'readest_transfer_queue';
 const RETRY_DELAY_BASE_MS = 2000;
+
+/**
+ * The AppService contract doesn't know about cancellation, but the desktop
+ * implementation accepts the native transfer id as a trailing optional arg.
+ */
+type CancellableAppService = AppService & {
+  uploadBook(book: Book, onProgress?: ProgressHandler, transferId?: number): Promise<void>;
+  downloadBook(
+    book: Book,
+    onlyCover?: boolean,
+    redownload?: boolean,
+    onProgress?: ProgressHandler,
+    transferId?: number,
+  ): Promise<void>;
+};
 
 interface PersistedQueueData {
   transfers: Record<string, TransferItem>;
@@ -18,6 +35,10 @@ class TransferManager {
   private appService: AppService | null = null;
   private isProcessing = false;
   private abortControllers: Map<string, AbortController> = new Map();
+  // Numeric id shared with the Rust commands so `cancel_transfer` can reach the
+  // in-flight request; the store's string id remains the only transfer id.
+  private nativeTransferIds: Map<string, number> = new Map();
+  private nextNativeTransferId = Math.floor(Math.random() * 0xfffffffe) + 1;
   private isInitialized = false;
   private getLibrary: (() => Book[]) | null = null;
   private updateBook: ((book: Book) => Promise<void>) | null = null;
@@ -126,6 +147,18 @@ class TransferManager {
       this.abortControllers.delete(transferId);
     }
 
+    // `abort()` only stops the progress UI; the Rust side needs an explicit
+    // cancel marker to stop reading/writing the file.
+    const nativeTransferId = this.nativeTransferIds.get(transferId);
+    if (nativeTransferId !== undefined) {
+      if (isTauriAppPlatform()) {
+        invoke('cancel_transfer', { id: nativeTransferId }).catch((error) => {
+          console.warn('Failed to cancel native transfer:', error);
+        });
+      }
+      this.nativeTransferIds.delete(transferId);
+    }
+
     useTransferStore.getState().setTransferStatus(transferId, 'cancelled');
     this.persistQueue();
   }
@@ -213,6 +246,9 @@ class TransferManager {
     store.setTransferStatus(transfer.id, 'in_progress');
     store.setActiveCount(store.getActiveTransfers().length + 1);
 
+    const nativeTransferId = this.nextNativeTransferId++;
+    this.nativeTransferIds.set(transfer.id, nativeTransferId);
+
     const progressHandler = (progress: ProgressPayload) => {
       if (abortController.signal.aborted) return;
 
@@ -237,18 +273,44 @@ class TransferManager {
         throw new Error(_('Book not found in library'));
       }
 
+      const appService = this.appService as CancellableAppService;
+
+      // A cancel can land while the awaits below are in flight; the native
+      // command may even report success if the marker arrived after its last
+      // check. Whoever wins, the user's cancel must not be overwritten by a
+      // `completed` status or a fresh `downloadedAt`/`uploadedAt` timestamp.
+      const cancelIfAborted = (): boolean => {
+        if (!abortController.signal.aborted) return false;
+        // The user may already have hit retry, which puts this transfer back
+        // to `pending` while this (old) attempt is still winding down. Only the
+        // attempt that still owns `in_progress` may mark it cancelled,
+        // otherwise a synchronous retry is silently overwritten.
+        const current = useTransferStore.getState().transfers[transfer.id];
+        if (current?.status === 'in_progress') {
+          useTransferStore.getState().setTransferStatus(transfer.id, 'cancelled');
+        }
+        return true;
+      };
+
       if (transfer.type === 'upload') {
-        await this.appService.uploadBook(book, progressHandler);
+        await appService.uploadBook(book, progressHandler, nativeTransferId);
+        if (cancelIfAborted()) return;
         book.uploadedAt = Date.now();
         await this.updateBook(book);
       } else if (transfer.type === 'download') {
-        await this.appService.downloadBook(book, false, false, progressHandler);
+        await appService.downloadBook(book, false, false, progressHandler, nativeTransferId);
+        if (cancelIfAborted()) return;
         book.downloadedAt = Date.now();
         await this.updateBook(book);
       } else if (transfer.type === 'delete') {
         await this.appService.deleteBook(book, 'cloud');
+        if (cancelIfAborted()) return;
         await this.updateBook(book);
       }
+
+      // `updateBook` is awaited too; re-check so a cancel during persistence
+      // can't be flipped back to completed.
+      if (cancelIfAborted()) return;
 
       useTransferStore.getState().setTransferStatus(transfer.id, 'completed');
 
@@ -266,12 +328,26 @@ class TransferManager {
         });
       }
     } catch (error) {
-      if (abortController.signal.aborted) {
-        // Already cancelled, don't update status
+      // Cancellation arrives from two sources: the local abort controller and
+      // the serialized Rust `transfer cancelled` error (a string, not an
+      // `Error`). Neither must fall through to the retry/failed path.
+      if (abortController.signal.aborted || isTransferCancelled(error)) {
+        const current = useTransferStore.getState().transfers[transfer.id];
+        // Same guard as `cancelIfAborted`: a retry may already own the state.
+        if (current?.status === 'in_progress') {
+          useTransferStore.getState().setTransferStatus(transfer.id, 'cancelled');
+        }
         return;
       }
 
-      const errorMessage = error instanceof Error ? error.message : _('Unknown error');
+      // Tauri rejects with the serialized Rust error string (e.g.
+      // "2 of 5 parts failed: ..."), so prefer it over the generic fallback.
+      const errorMessage =
+        typeof error === 'string'
+          ? error
+          : error instanceof Error
+            ? error.message
+            : _('Unknown error');
       const currentStore = useTransferStore.getState();
       const currentTransfer = currentStore.transfers[transfer.id];
 
@@ -318,6 +394,7 @@ class TransferManager {
       }
     } finally {
       this.abortControllers.delete(transfer.id);
+      this.nativeTransferIds.delete(transfer.id);
 
       const currentStore = useTransferStore.getState();
       currentStore.setActiveCount(Math.max(0, currentStore.getActiveTransfers().length));

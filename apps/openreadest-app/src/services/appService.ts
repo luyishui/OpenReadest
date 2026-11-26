@@ -78,7 +78,7 @@ import {
   batchGetDownloadUrls,
 } from '@/libs/storage';
 import { ClosableFile } from '@/utils/file';
-import { ProgressHandler } from '@/utils/transfer';
+import { ProgressHandler, bindTransferId, isTransferCancelled } from '@/utils/transfer';
 import { TxtToEpubConverter } from '@/utils/txt';
 import { BOOK_FILE_NOT_FOUND_ERROR } from './errors';
 import { CustomTextureInfo } from '@/styles/textures';
@@ -430,7 +430,20 @@ export abstract class BaseAppService implements AppService {
         await this.fs.createDir(getDir(book), 'Books');
       }
       const bookFilename = getLocalBookFilename(book);
-      if (saveBook && !transient && (!(await this.fs.exists(bookFilename, 'Books')) || overwrite)) {
+      const bookFileExists = await this.fs.exists(bookFilename, 'Books');
+      // An interrupted import can leave a truncated book file behind; if its
+      // size doesn't match the source we're importing, rewrite it even when the
+      // caller didn't ask for an explicit overwrite.
+      let bookFileIncomplete = false;
+      if (bookFileExists && !overwrite) {
+        try {
+          const { size } = await this.fs.stats(bookFilename, 'Books');
+          bookFileIncomplete = size !== fileobj.size;
+        } catch (error) {
+          console.warn('Failed to stat existing book file:', error);
+        }
+      }
+      if (saveBook && !transient && (!bookFileExists || overwrite || bookFileIncomplete)) {
         if (/\.txt$/i.test(filename)) {
           await this.fs.writeFile(bookFilename, 'Books', fileobj);
         } else if (typeof file === 'string' && isContentURI(file)) {
@@ -544,7 +557,7 @@ export abstract class BaseAppService implements AppService {
     return downloadUrl;
   }
 
-  async uploadBook(book: Book, onProgress?: ProgressHandler): Promise<void> {
+  async uploadBook(book: Book, onProgress?: ProgressHandler, transferId?: number): Promise<void> {
     let uploaded = false;
     const completedFiles = { count: 0 };
     let toUploadFpCount = 0;
@@ -563,7 +576,10 @@ export abstract class BaseAppService implements AppService {
       bookFileExist = true;
     }
 
-    const handleProgress = createProgressHandler(toUploadFpCount, completedFiles, onProgress);
+    const handleProgress = bindTransferId(
+      createProgressHandler(toUploadFpCount, completedFiles, onProgress),
+      transferId,
+    );
 
     if (coverExist) {
       const lfp = getCoverFilename(book);
@@ -639,6 +655,7 @@ export abstract class BaseAppService implements AppService {
     onlyCover = false,
     redownload = false,
     onProgress?: ProgressHandler,
+    transferId?: number,
   ): Promise<void> {
     let bookDownloaded = false;
     let bookCoverDownloaded = false;
@@ -654,7 +671,10 @@ export abstract class BaseAppService implements AppService {
       toDownloadFpCount++;
     }
 
-    const handleProgress = createProgressHandler(toDownloadFpCount, completedFiles, onProgress);
+    const handleProgress = bindTransferId(
+      createProgressHandler(toDownloadFpCount, completedFiles, onProgress),
+      transferId,
+    );
 
     if (!(await this.fs.exists(getDir(book), 'Books'))) {
       await this.fs.createDir(getDir(book), 'Books');
@@ -668,6 +688,11 @@ export abstract class BaseAppService implements AppService {
         bookCoverDownloaded = true;
       }
     } catch (error) {
+      // A user cancellation must not be swallowed as "this book has no cover",
+      // otherwise the book download would start right after the cancel.
+      if (isTransferCancelled(error)) {
+        throw error;
+      }
       // don't throw error here since some books may not have cover images at all
       console.log(`Failed to download cover file for book: '${book.title}'`, error);
     } finally {
