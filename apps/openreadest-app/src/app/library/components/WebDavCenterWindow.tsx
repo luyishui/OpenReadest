@@ -576,6 +576,7 @@ export const WebDavCenterWindow = () => {
         {
           books: pickBooks,
           includeLibrary: false,
+          direction: mode,
           includeStatistics: isReadingStatsEnabled(useSettingsStore.getState().settings),
         },
         {

@@ -13,8 +13,19 @@ import { computeLocalFingerprint, LocalFingerprint } from './fingerprint';
 import { mergeWebDavJsonContent } from './contentMerge';
 import { stripDeviceLocalFieldsFromJsonText } from './deviceFields';
 import {
+  areLocalFingerprintsEqual,
   createEmptyWebDavSyncState,
+  buildDeviceWebDavSyncBase,
+  buildSharedWebDavSyncPublishState,
+  dropRemovedSyncEntries,
+  hasLocalAuthoritativeMarker,
+  isLocalAuthoritativeOwner,
+  isLocalAuthoritativeOwnerOnly,
   mergeWebDavSyncStates,
+  stripLocalAuthoritativeMarker,
+  toDeviceLocalWebDavSyncState,
+  toSharedWebDavSyncState,
+  upgradeLegacyLocalState,
   WebDavSyncStateEntry,
   WebDavSyncStateRemoteFingerprint,
   WebDavSyncStateV1,
@@ -31,7 +42,10 @@ import {
   READEST_WEBDAV_SYSTEM_DIR,
 } from './paths';
 import { StatisticsDb } from '@/services/statistics/statisticsDb';
-import { STATISTICS_SYNC_KEY, syncStatisticsWithWebDav } from '@/services/statistics/statisticsSync';
+import {
+  STATISTICS_SYNC_KEY,
+  syncStatisticsWithWebDav,
+} from '@/services/statistics/statisticsSync';
 
 type SyncCallbacks = {
   onProgress?: (progress: WebDavSyncProgress) => void;
@@ -85,17 +99,6 @@ const ensuredRemoteDirs = new Set<string>();
 const remoteDirCacheKey = (profile: WebDavProfile, dir: string) =>
   `${profile.serverUrl}|${profile.remotePath ?? ''}|${dir}`;
 
-const areLocalFingerprintsEqual = (
-  a?: WebDavSyncStateEntry['local'],
-  b?: WebDavSyncStateEntry['local'],
-): boolean => {
-  if (!a && !b) return true;
-  if (!a || !b) return false;
-  if (a.md5 && b.md5) return a.md5 === b.md5;
-  if (typeof a.size === 'number' && typeof b.size === 'number') return a.size === b.size;
-  return false;
-};
-
 // 墓碑清扫专用的"同一文件"判定：删除是不可逆操作，要求有证据相同才删。
 // areLocalFingerprintsEqual 对"两端都缺"返回 true（常规同步语义），这里反过来：
 // 两端必须至少有一对可比字段（md5 优先、size 兜底）且相等，才认为当前文件就是
@@ -129,6 +132,41 @@ const parseHttpDateMs = (value?: string): number | undefined => {
   if (!value) return undefined;
   const ms = Date.parse(value);
   return Number.isFinite(ms) ? ms : undefined;
+};
+
+// 合并并列时优先保留带「远端不可信」标记的条目（见 mergeWebDavSyncStates）：
+// 主动清除/改写标记时，updatedAt 必须严格大于原条目，否则同一毫秒内清掉的标记
+// 会被写侧重读合并重新加回来。
+const bumpUpdatedAt = (entry?: WebDavSyncStateEntry): number =>
+  Math.max(Date.now(), (entry?.updatedAt ?? 0) + 1);
+
+// 放弃标记后条目只剩 updatedAt（例如本设备只从共享状态继承了 marker、没有任何
+// 自己的 local/remote 基准）：空条目没有信息量，留着会以新的 updatedAt 参与
+// 后续合并排序，直接把 key 移除并记入 removedKeys（发布视图里也一并移除）。
+const isEmptySyncEntry = (entry: WebDavSyncStateEntry): boolean =>
+  Object.keys(entry).every((key) => key === 'updatedAt');
+
+/**
+ * 放弃「远端不可信」标记（远端已被其他设备修复/改写/删除，标记前提不再成立）。
+ * 返回新的 baseEntry（条目被移除时为空对象），调用方据此继续走正常判断流程。
+ */
+const abandonLocalAuthoritativeMarker = (
+  state: WebDavSyncStateV1,
+  itemKey: string,
+  baseEntry: WebDavSyncStateEntry,
+  removedKeys?: Set<string>,
+): WebDavSyncStateEntry => {
+  const abandoned: WebDavSyncStateEntry = {
+    ...stripLocalAuthoritativeMarker(baseEntry),
+    updatedAt: bumpUpdatedAt(baseEntry),
+  };
+  if (isEmptySyncEntry(abandoned)) {
+    delete state.entries[itemKey];
+    removedKeys?.add(itemKey);
+    return {};
+  }
+  state.entries[itemKey] = abandoned;
+  return abandoned;
 };
 
 const pickNewestSide = (conflict: WebDavConflictItem): 'local' | 'remote' => {
@@ -183,6 +221,13 @@ const uploadLocalFile = async (
     // JSON/内存路径承担，流式路径仅用于非 JSON 书文件（不需要 If-Match 语义）。
     const absolutePath = await appService.resolveFilePath(localPath, 'Books');
     return client.putFileFromPath(remotePath, absolutePath);
+  }
+
+  if (!isJsonPath(localPath)) {
+    // Web 非 JSON 书文件：直接上传原始 File/Blob，由 fetch 按需读取，避免整体读入
+    // ArrayBuffer 导致大文件内存峰值/截断（#8）。上传后由调用方校验远端大小。
+    const file = await appService.openFile(localPath, 'Books');
+    return client.put(remotePath, file);
   }
 
   const data = (await appService.readFile(
@@ -347,17 +392,148 @@ const readRemoteState = async (client: WebDavClient): Promise<RemoteStateReadRes
   return { state: parsed, unknown: false };
 };
 
+/**
+ * 写入前重读远端共享状态（仅在写路径使用）：读不到/损坏时返回 state=null，
+ * 调用方必须放弃本次写入——整份 JSON 覆盖会把其他设备的指纹与标记抹掉。
+ */
+const readSharedStateForWrite = async (
+  client: WebDavClient,
+): Promise<
+  | { state: WebDavSyncStateV1; etag?: string; reason?: undefined }
+  | { state: null; etag?: undefined; reason: string }
+> => {
+  const res = await client.get(getRemoteSyncStatePath());
+  if (!res.ok) {
+    if (NOT_FOUND_STATUSES.has(res.status)) {
+      return { state: createEmptyWebDavSyncState() };
+    }
+    return {
+      state: null,
+      reason: res.error || `读取远端同步状态失败（${res.status || '未知错误'}）`,
+    };
+  }
+  if (!res.data) return { state: null, reason: '远端同步状态文件为空' };
+  const parsed = safeJsonParse<WebDavSyncStateV1>(new TextDecoder().decode(res.data));
+  if (!parsed || parsed.version !== 1) {
+    return { state: null, reason: '远端同步状态文件损坏或版本不兼容' };
+  }
+  return { state: parsed, etag: normalizeEtag(res.headers.get('etag')) };
+};
+
+/**
+ * 共享状态写入（P1-4/P1-5）：绝不无条件 PUT 整份 JSON。
+ * 1. 写入前重读远端状态，做条目级合并（mergeWebDavSyncStates）：本轮未处理的
+ *    remote-only 条目（其他设备的活条目）原样保留，本设备更新过的条目按
+ *    updatedAt 胜出——旧快照回写不会再抹掉刚发布的「远端不可信」标记。
+ * 2. 带 If-Match 条件写；412 说明读后被并发改写，重读合并后重试一次。
+ * 服务器不支持 If-Match 时忽略该头，退化为合并后的普通写入（仍保留条目级合并）。
+ * removedKeys：本轮被主动删除的条目（墓碑复活等）。合并会把远端残留的旧墓碑
+ * 重新加回来，所以每次合并（含 412 重试）后都要再删一次。
+ */
 const writeRemoteState = async (
   client: WebDavClient,
   profile: WebDavProfile,
   state: WebDavSyncStateV1,
-) => {
-  const bytes = new TextEncoder().encode(JSON.stringify(state));
-  await ensureRemoteDirsForFile(client, profile, getRemoteSyncStatePath());
-  return client.put(getRemoteSyncStatePath(), bytes, {
-    contentType: 'application/json; charset=utf-8',
-  });
+  removedKeys?: Iterable<string>,
+): Promise<{ ok: boolean; status: number; headers: Headers; error?: string }> => {
+  const path = getRemoteSyncStatePath();
+  await ensureRemoteDirsForFile(client, profile, path);
+  const ourEntries = toSharedWebDavSyncState(state);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const current = await readSharedStateForWrite(client);
+    if (!current.state) {
+      return { ok: false, status: 0, headers: new Headers(), error: current.reason };
+    }
+    // 本设备本轮视图优先（含同毫秒并列）：它刚由最新探测/上传/标记结果构建；
+    // 远端 current 只用于补齐本轮未处理的条目。
+    const publish = mergeWebDavSyncStates(ourEntries, current.state);
+    // 重读合并/412 重试会把要移除的条目又加回来：每次合并后按本轮删除集再删一次。
+    dropRemovedSyncEntries(publish, ourEntries, removedKeys);
+    const bytes = new TextEncoder().encode(JSON.stringify(publish));
+    const res = await client.put(path, bytes, {
+      contentType: 'application/json; charset=utf-8',
+      ifMatch: formatIfMatch(current.etag),
+    });
+    if (res.ok) return res;
+    if (res.status !== 412 || attempt > 0) return res;
+    // 并发写入：远端状态在读取后已被改写，重读 + 重新合并后再试一次。
+  }
+  return { ok: false, status: 412, headers: new Headers(), error: '同步状态被并发修改' };
 };
+
+/**
+ * P0：上传成功（PUT 2xx）但上传后校验失败（大小不一致 / 无法验证）后的状态收敛。
+ *
+ * 此时远端就是本次 PUT 写入的对象，可能被截断；也可能是 PROPFIND 瞬时 5xx
+ * （远端其实完好）——两种情况都不能证明远端内容可信，但也都不能证明远端坏到
+ * 可以丢弃。因此**绝不删除远端对象**：DELETE 既会抹掉可能完好/其他设备刚写入的
+ * 新版本（P0），又会让对端看到「远端缺失」后重传它的旧版本，造成回滚；封面等
+ * 非书目二进制被删还会级联触发对端的墓碑删除。
+ *
+ * 改为写一个共享的「远端不可信」标记（localAuthoritativeAt + 两个指纹）：
+ * - 标记永不过期：只要标记存在，任何 syncMode/冲突策略/设备都禁止下载该 key，
+ *   直到一次校验通过的上传清除它；
+ * - 标记后 LOCAL_AUTHORITATIVE_TTL_MS 内，只有标记方（本设备基准与当前内容都等于
+ *   localAuthoritativeLocal）可以上传修复；超过窗口后任何有本地副本的设备都可以
+ *   上传修复（标记方设备丢失/长期离线不会永久卡死）；
+ * - 修复前必须重新探测远端，并和 localAuthoritativeRemote 比对（PUT ETag 或上传后
+ *   PROPFIND 结果）；远端已不是那个坏对象则放弃标记走正常流程；
+ * - localAuthoritativeAt 只在首次标记时写入，重复失败不刷新（窗口以首次失败为基准）；
+ * - 绝不写 deletedAt：墓碑会被清扫流程当成远端删除，反过来删本地文件；
+ * - 标记随共享状态发布（toSharedWebDavSyncState），其他设备同样受保护。
+ */
+const markLocalAuthoritativeAfterFailedUpload = (
+  state: WebDavSyncStateV1,
+  itemKey: string,
+  baseEntry: WebDavSyncStateEntry,
+  localFingerprint: LocalFingerprint | null,
+  probedRemote?: WebDavSyncStateRemoteFingerprint,
+): void => {
+  const now = Date.now();
+  // 保护标记只用于活条目：即使 baseEntry 意外带墓碑字段，也不能让标记条目
+  // 进入墓碑清扫流程（那会反向删除本地文件）。
+  const {
+    deletedAt: _deletedAt,
+    observed: _observed,
+    localAuthoritativeAt: _localAuthoritativeAt,
+    localAuthoritativeLocal: _localAuthoritativeLocal,
+    localAuthoritativeRemote: _localAuthoritativeRemote,
+    unverified: _unverified,
+    // 本次无法识别坏对象时这两个字段都不能留旧值：remote 由下方按本次证据重建。
+    local: _local,
+    remote: _remote,
+    ...liveBase
+  } = baseEntry;
+  const markerLocal = localFingerprint ?? baseEntry.local;
+  // P1-3：坏远端指纹只记录**本次**真的识别到的对象（PUT ETag 或上传后 PROPFIND）。
+  // 本次无法识别（无 ETag + 后置 PROPFIND 失败）时清空 localAuthoritativeRemote
+  // 与 remote，保持标记存续（只禁下载、允许修复）。绝不回退到上一轮的旧指纹：
+  // 那个对象已被本次 PUT 覆盖，下一轮探测到新坏对象 R2 ≠ R1 会被误判成「别人已
+  // 改写」而放弃标记，各设备随后就会下载 R2。也不回退 baseEntry.remote（上传前
+  // 的旧基准，不是本次写入的对象）。
+  const markerRemote = probedRemote;
+  state.entries[itemKey] = {
+    ...liveBase,
+    ...(markerLocal ? { local: markerLocal } : {}),
+    ...(markerRemote ? { remote: markerRemote } : {}),
+    localAuthoritativeAt:
+      typeof baseEntry.localAuthoritativeAt === 'number' ? baseEntry.localAuthoritativeAt : now,
+    ...(markerLocal ? { localAuthoritativeLocal: markerLocal } : {}),
+    ...(markerRemote ? { localAuthoritativeRemote: markerRemote } : {}),
+    // 严格晚于原条目：同毫秒并列合并优先保留带标记的条目（见 mergeWebDavSyncStates）。
+    updatedAt: Math.max(now, (baseEntry.updatedAt ?? 0) + 1),
+    remoteProbeAt: now,
+  };
+};
+
+// 条目集合的稳定签名：按 key 排序后比较，避免对象键顺序差异造成「恒 dirty」的
+// 无意义回写（条目级内容相同即视为一致）。
+const stateEntriesSignature = (state: WebDavSyncStateV1): string =>
+  JSON.stringify(Object.entries(state.entries).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+
+// 同步方向：both 为双向收敛（自动同步/全量同步）；upload/download 为手动单向传输，
+// 只沿指定方向搬运文件，绝不删除任何一端的文件，也不应用墓碑（#18/#20）。
+export type WebDavSyncMode = 'upload' | 'download' | 'both';
 
 export const syncWebDavSelection = async (
   appService: AppService,
@@ -380,6 +556,8 @@ export const syncWebDavSelection = async (
      * DEFAULT_REMOTE_PROBE_INTERVAL_MS 的说明。
      */
     remoteProbeIntervalMs?: number;
+    // 同步方向，默认 both。手动上传/下载入口必须显式传入单向模式。
+    direction?: WebDavSyncMode;
   },
   callbacks?: SyncCallbacks,
   control?: SyncControl,
@@ -395,16 +573,23 @@ export const syncWebDavSelection = async (
 
   await ensureRemoteRoot(client, profile);
 
-  const localState = await readLocalState(appService);
+  const localStateRaw = await readLocalState(appService);
+  // 旧版本地状态（缺 localFormat）里活条目的 local 指纹可能混有其它设备的配对，
+  // 必须先在读取后立即升级成 unverified，由下方条目循环按当前本地文件校验后才
+  // 可作为本设备基准。若跳过这一步，buildDeviceWebDavSyncBase 会把
+  // localFormat: 2 直接写回本地，下一次读取再也识别不出这些不可信指纹，旧状态
+  // 就会被当成本设备自己的同步基准（并可能以 observed 墓碑的形式发布给其它设备）。
+  const localState = upgradeLegacyLocalState(localStateRaw);
   const remoteStateRead = await readRemoteState(client);
   const remoteState = remoteStateRead.state;
-  const state = mergeWebDavSyncStates(localState, remoteState);
+  const state = buildDeviceWebDavSyncBase(localState, remoteState);
 
   const includeLibrary = options.includeLibrary ?? true;
   const includeBookFiles = options.includeBookFiles ?? true;
   const includeConfig = options.includeConfig ?? true;
   const includeCovers = options.includeCovers ?? true;
   const includeStatistics = (options.includeStatistics ?? true) && !options.dryRun;
+  const syncMode: WebDavSyncMode = options.direction ?? 'both';
 
   // 书目文件条目额外携带该书在本地书架（library.json）中的存活状态：
   // 「移除设备副本」（deleteAction:'local'）只删 bookFile、保留书架活条目，
@@ -493,9 +678,15 @@ export const syncWebDavSelection = async (
     );
   }
 
+  // 本轮被主动删除的条目（墓碑复活等）：发布视图里必须一并移除。
+  const removedKeys = new Set<string>();
+
   let stateDirty =
-    JSON.stringify(state) !== JSON.stringify(localState) ||
-    JSON.stringify(state) !== JSON.stringify(remoteState);
+    // 与升级前的原始本地状态比较：升级本身（unverified 标记 + localFormat）也要
+    // 落盘，未在本轮处理的条目才能带着标记等待下次校验，而不是被直接当成可信基准。
+    // 比较「本地实际会落盘的内容」而不是内存状态：从共享状态继承来、不属于本设备
+    // 的标记只在内存里生效，不能被算成待落盘的本地变化。
+    JSON.stringify(toDeviceLocalWebDavSyncState(state)) !== JSON.stringify(localStateRaw);
 
   if (!options.dryRun) {
     // 墓碑清理的作用域：墓碑可经共享状态文件（webdav-sync-state.json）到达
@@ -510,6 +701,8 @@ export const syncWebDavSelection = async (
     const selectedKeys = new Set(items.map((i) => i.key));
     for (const [key, entry] of Object.entries(state.entries)) {
       if (!entry.deletedAt || !key.startsWith('Books/')) continue;
+      // 单向手动传输不应用墓碑：删除传播只属于双向收敛。
+      if (syncMode !== 'both') continue;
       if (!includeLibrary && !selectedKeys.has(key)) continue;
       const localPath = key.slice('Books/'.length);
 
@@ -534,6 +727,7 @@ export const syncWebDavSelection = async (
           !isSameLocalFileAsTombstone(entry.local, localFingerprint));
       if (revived) {
         delete state.entries[key];
+        removedKeys.add(key);
         stateDirty = true;
         continue;
       }
@@ -575,7 +769,7 @@ export const syncWebDavSelection = async (
     progress.currentPath = item.key;
     callbacks?.onProgress?.({ ...progress });
 
-    const baseEntry = state.entries[item.key] ?? {};
+    let baseEntry = state.entries[item.key] ?? {};
     let localFingerprint: LocalFingerprint | null = null;
     if (item.localPath) {
       try {
@@ -583,7 +777,10 @@ export const syncWebDavSelection = async (
           appService,
           item.localPath,
           'Books',
-          baseEntry.local,
+          // unverified 基准可能来自其它设备：它的 md5/size/mtime 不能作为
+          // "本地文件自上次同步未变"的捷径依据（size+mtime 恰好相同时会把
+          // 外设备 md5 原样带回来），必须按当前本地文件重新计算指纹。
+          baseEntry.unverified ? undefined : baseEntry.local,
         );
       } catch {
         // 本地读取失败（IO 抖动/权限）：跳过该条目并保持状态不变，
@@ -594,6 +791,36 @@ export const syncWebDavSelection = async (
         continue;
       }
     }
+    // P1：旧版本地状态遗留的活条目（upgradeLegacyLocalState 标记的 unverified）。
+    // 其 local+remote 配对可能来自其它设备：只有当前本地文件存在且指纹一致，
+    // 才能证明这是本设备自己的同步基准，此时去掉标记、照常参与同步。
+    // 否则只丢弃不可信的 local（remote 与其余字段保留，作为「远端已知、本地无
+    // 基准」的输入），按无本地基准处理——不能整条删掉：删掉后本地存在会被判成
+    // 「本地变更 + 远端变更」冲突，本地已删则会重新下载远端文件留下僵尸副本。
+    // 也尤其不能保留 baseEntry.local，否则 markDeleted 的 observedTombstone 判据
+    // (b) 会把外设备指纹标成 observed 发布出去（对端据此判定"同一文件"而误删本地），
+    // localDeletion 也会据它删除对端文件。
+    if (baseEntry.unverified && !baseEntry.deletedAt) {
+      const { unverified: _unverified, ...verifiedEntry } = baseEntry;
+      if (localFingerprint && areLocalFingerprintsEqual(localFingerprint, baseEntry.local)) {
+        baseEntry = verifiedEntry;
+        state.entries[item.key] = verifiedEntry;
+      } else {
+        const { local: _untrustedLocal, ...withoutLocal } = verifiedEntry;
+        baseEntry = withoutLocal;
+        state.entries[item.key] = withoutLocal;
+      }
+      stateDirty = true;
+    }
+    // 「远端不可信」标记：只要存在，该 key 就永久禁止下载（任何 syncMode/冲突
+    // 策略/设备），直到一次校验通过的上传清除它。上传修复权限随时间放宽：
+    // - 标记后 LOCAL_AUTHORITATIVE_TTL_MS 内：只有标记方（本设备同步基准与当前
+    //   内容都等于标记内容）可以修复；从未同步过该条目的设备没有基准，即使内容
+    //   相同也不是标记方（探针 C）；
+    // - 超过窗口后：任何有本地副本的设备都可以上传修复（标记方消失不会永久卡死）。
+    let markerActive = hasLocalAuthoritativeMarker(baseEntry);
+    const markerOwner = markerActive && isLocalAuthoritativeOwner(baseEntry, localFingerprint);
+    const markerOwnerOnly = isLocalAuthoritativeOwnerOnly(baseEntry.localAuthoritativeAt);
     const localExists = !!localFingerprint;
     const localChanged =
       localExists && !areLocalFingerprintsEqual(localFingerprint ?? undefined, baseEntry.local);
@@ -603,12 +830,14 @@ export const syncWebDavSelection = async (
     // 才可跳过本轮 PROPFIND，直接信任缓存的远端指纹。此时唯一可能的结论是
     // "无需同步"（远端变更的检测由时间窗外的强制探测兜底）；任何删除/冲突/
     // 传输判定路径都不走缓存，保证正确性（不引入"远端被改而本地无感知"的回归，
-    // 仅在窗口内把检测延迟约束在时间窗内）。
+    // 仅在窗口内把检测延迟约束在时间窗内）。标记条目永不走短路：修复前必须
+    // 重新探测远端，确认它还是不是标记时记录的那个坏对象。
     const probeIntervalMs = options.remoteProbeIntervalMs ?? DEFAULT_REMOTE_PROBE_INTERVAL_MS;
     const remoteProbeFresh =
       typeof baseEntry.remoteProbeAt === 'number' &&
       Date.now() - baseEntry.remoteProbeAt < probeIntervalMs;
     const canSkipRemoteProbe =
+      !markerActive &&
       !!localFingerprint &&
       !baseEntry.deletedAt &&
       !!baseEntry.remote &&
@@ -642,6 +871,60 @@ export const syncWebDavSelection = async (
     const remoteExists = remoteSnapshot.kind === 'found';
     const remoteChanged =
       remoteExists && !areRemoteFingerprintsEqual(remoteFingerprint, baseEntry.remote);
+
+    // 修复前必须重新探测远端（markerActive 时上面已强制 PROPFIND）：
+    // - 远端指纹已不是标记时观察到的那个坏对象 → 别人已经修复/改写过（或远端被
+    //   删除），标记的前提消失。放弃标记并按正常逻辑重新判断（绝不覆盖已验证的修复）。
+    // - 标记缺少坏远端指纹（PUT 2xx 但既无 ETag 又无法 PROPFIND 的极端情况）：
+    //   无法比对，但标记永不自动过期，不能因此永久禁止上传修复；按「远端仍可能
+    //   是坏对象」处理——只允许符合权限的设备上传修复，下载仍然禁止。
+    let markerAbandoned = false;
+    // 放弃标记后若远端大小与本地指纹大小不一致，说明两端确实是不同对象（可能是
+    // 别的设备写坏的截断对象）。此时必须进入冲突/修复分支（可见），绝不能因为
+    // local/remote 都「未变」落到「无需同步」，让坏远端永久留存（P1-1 事故）。
+    let abandonedRemoteSizeMismatch = false;
+    if (markerActive) {
+      const markedRemote = baseEntry.localAuthoritativeRemote;
+      const remoteStillMarkedBad =
+        remoteExists &&
+        !!markedRemote &&
+        areRemoteFingerprintsEqual(remoteFingerprint, markedRemote);
+      if (!remoteExists) {
+        baseEntry = abandonLocalAuthoritativeMarker(state, item.key, baseEntry, removedKeys);
+        markerActive = false;
+        stateDirty = true;
+        markerAbandoned = true;
+        log(
+          'download',
+          item.key,
+          'skipped',
+          '远端对象已不存在，放弃「远端不可信」标记，按正常逻辑重新判断',
+        );
+      } else if (!!markedRemote && !remoteStillMarkedBad) {
+        // 放弃后若普通条目只剩 updatedAt，abandonLocalAuthoritativeMarker 已把 key
+        // 移除并加入 removedKeys；后续正常流程若重新上传成功会再写回活条目
+        //（removedKeys 只删除发布视图里没有本轮最新基准的条目）。
+        baseEntry = abandonLocalAuthoritativeMarker(state, item.key, baseEntry, removedKeys);
+        markerActive = false;
+        stateDirty = true;
+        markerAbandoned = true;
+        abandonedRemoteSizeMismatch =
+          !!localFingerprint &&
+          typeof localFingerprint.size === 'number' &&
+          typeof remoteFingerprint?.size === 'number' &&
+          remoteFingerprint.size !== localFingerprint.size;
+        log(
+          'download',
+          item.key,
+          'skipped',
+          '远端已被其他设备改写，放弃「远端不可信」标记，按正常逻辑重新判断',
+        );
+      }
+    }
+    const markerRepair = markerActive && !markerAbandoned;
+    // 标记存续期间下载永久禁止（任何 syncMode/策略/设备）；只有满足上传权限的
+    // 设备可以修复：窗口内仅标记方，窗口过后任何有本地副本的设备。
+    const mayUploadRepair = markerRepair && localExists && (markerOwner || !markerOwnerOnly);
 
     let completedTransfer: 'upload' | 'download' | 'merge' | null = null;
     let operationFailed = false;
@@ -679,6 +962,26 @@ export const syncWebDavSelection = async (
       callbacks?.onProgress?.({ ...progress });
       if (options.dryRun) {
         log('download', item.key, 'skipped', '模拟执行');
+        return;
+      }
+      // 标记存续期间永久禁止下载：远端对象可能是截断/损坏的那一份。这里再加一道
+      // 兜底，保证任何分支、任何 syncMode/冲突策略都不会把不可信对象写回本地。
+      if (hasLocalAuthoritativeMarker(state.entries[item.key])) {
+        log('download', item.key, 'skipped', '远端副本不可信，标记存续期间禁止下载，已跳过');
+        return;
+      }
+      // P1-6 fail-closed：远端同步状态读不到时，本轮的 local/remote 基准与标记
+      // （包括「远端不可信」）全都不可知，无法判断远端对象是不是被写坏/截断的那个。
+      // 禁止一切下载覆盖（上传不受影响）；下一次状态可读后自动恢复。
+      if (remoteStateRead.unknown) {
+        log(
+          'download',
+          item.key,
+          'skipped',
+          localExists
+            ? '读取远端同步状态失败，远端副本可信度未知，已跳过下载（本地文件保持不变）'
+            : '读取远端同步状态失败，远端副本可信度未知，已跳过下载',
+        );
         return;
       }
       try {
@@ -751,6 +1054,11 @@ export const syncWebDavSelection = async (
     // 删除 / null|undefined=书架活条目）；cover/config/library 条目不带该键。
     const isBookFileItem = 'bookDeletedAt' in item;
     const localEntryDeleted = item.bookDeletedAt != null;
+    // P1-4：带「远端不可信」标记 + 用户显式删书（书架条目已删除）：删除意图优先。
+    // 标记只禁止下载不可信远端，不能把用户的删除永久拦截（否则远端对象与标记都
+    // 留着）。markDeleted 会写墓碑（新条目对象本身不含三个标记字段）并按现有
+    // 逻辑删远端；无本地副本的普通标记条目（书架条目仍存活）依旧跳过。
+    const markerExplicitDeletion = markerRepair && localEntryDeleted;
     const localDeletion =
       synchronizedBefore &&
       !localExists &&
@@ -786,6 +1094,7 @@ export const syncWebDavSelection = async (
         !isSameLocalFileAsTombstone(baseEntry.local, localFingerprint ?? undefined);
       if (revived) {
         delete state.entries[item.key];
+        removedKeys.add(item.key);
         stateDirty = true;
         tombstoneCleared = true;
       }
@@ -806,7 +1115,11 @@ export const syncWebDavSelection = async (
         return;
       }
       try {
-        if (localDeletion || (tombstoneCleanup && remoteExists && allowRemoteTombstoneDelete)) {
+        if (
+          localDeletion ||
+          markerExplicitDeletion ||
+          (tombstoneCleanup && remoteExists && allowRemoteTombstoneDelete)
+        ) {
           const result = await client.delete(item.remotePath);
           if (!result.ok && result.status !== 404) throw new Error(result.error || '远端删除失败');
           log('upload', item.key, 'completed', '已同步本地删除');
@@ -815,7 +1128,9 @@ export const syncWebDavSelection = async (
         // 远端缺失对书目条目只意味着"未上传/待回补"（上方 remoteDeletion
         // 已收窄），墓碑驱动的本地删除同样要求书架条目已显式删除。
         if (
-          (remoteDeletion || (tombstoneCleanup && localExists && allowRemoteTombstoneDelete)) &&
+          (remoteDeletion ||
+            (markerExplicitDeletion && localExists) ||
+            (tombstoneCleanup && localExists && allowRemoteTombstoneDelete)) &&
           item.localPath
         ) {
           await appService.deleteFile(item.localPath, 'Books');
@@ -825,10 +1140,26 @@ export const syncWebDavSelection = async (
         // 墓碑携带删除前的本地指纹：清扫时据此区分"删除时的同一文件"
         // （指纹一致且 mtime 未变 → 可删）与"删除后重新导入的同路径文件"
         // （指纹不一致 → 复活），见 isSameLocalFileAsTombstone。
+        // 仅当本设备确实观察过该文件时才标记 observed（共享状态据此决定是否发布
+        // 指纹）：(a) 当前本地文件存在，指纹刚算出；(b) 基准条目由本设备自己的
+        // 活条目（无墓碑）提供 local，或继承自可信墓碑（observed）。
+        // 「远端不可信」标记期间的 local 不参与 (b)：那个基准是在远端校验失败的
+        // 上下文中写的，不能拿它给对端提供「同一文件」的删除证据。
+        // 例外：显式删书（markerExplicitDeletion）时标记在本次写入中被清除，
+        // 本设备自己的基准描述的就是刚被用户删掉的那份文件，可以观察并发布。
+        const baselineLocalTrusted = !markerActive || markerExplicitDeletion;
+        const baselineLocal = baseEntry.local;
+        const observedTombstone =
+          !!localFingerprint ||
+          (baselineLocalTrusted &&
+            !!baselineLocal &&
+            (!baseEntry.deletedAt || !!baseEntry.observed));
         state.entries[item.key] = {
-          local: localFingerprint ?? baseEntry.local,
+          local: localFingerprint ?? (baselineLocalTrusted ? baselineLocal : undefined),
           deletedAt,
-          updatedAt: deletedAt,
+          // P2：必须严格晚于原条目，否则同毫秒合并会被带标记的旧条目顶掉。
+          updatedAt: bumpUpdatedAt(baseEntry),
+          ...(observedTombstone ? { observed: true } : {}),
         };
         stateDirty = true;
         deletionHandled = true;
@@ -851,13 +1182,64 @@ export const syncWebDavSelection = async (
     let tombstoneForCleanup = tombstoneCleanup;
     if (tombstoneForCleanup && !localExists && remoteExists && !allowRemoteTombstoneDelete) {
       delete state.entries[item.key];
+      removedKeys.add(item.key);
       stateDirty = true;
       tombstoneForCleanup = false;
     }
 
-    if (localDeletion || remoteDeletion || bothDeleted || tombstoneForCleanup) {
+    if (markerRepair && !markerExplicitDeletion) {
+      // 标记存续期间：不下载、不删除。只有满足上传权限的设备可以用本地副本重传，
+      // 上传后校验通过才清标记（见下方上传后验证）。显式删书（markerExplicitDeletion）
+      // 例外：删除意图优先，落到下方删除分支。
+      if (syncMode === 'download') {
+        log('download', item.key, 'skipped', '远端副本不可信，标记存续期间禁止下载，已跳过');
+      } else if (!localExists) {
+        log(
+          'download',
+          item.key,
+          'skipped',
+          markerOwnerOnly
+            ? '远端副本不可信且本地无副本，等待标记方修复，已跳过'
+            : '远端副本不可信且本地无副本，等待修复，已跳过',
+        );
+      } else if (!mayUploadRepair) {
+        log(
+          'download',
+          item.key,
+          'skipped',
+          '远端副本不可信（上传校验未通过），等待标记方修复，已跳过',
+        );
+      } else {
+        await upload();
+      }
+    } else if (syncMode === 'upload') {
+      // 仅上传：本地有文件且与远端不一致（或远端缺失）才上传；不写本地、不删任何一端。
+      if (localExists && (!remoteExists || localChanged || remoteChanged)) {
+        await upload();
+      } else {
+        log('upload', item.key, 'skipped', localExists ? '无需同步' : '本地无文件，仅上传模式跳过');
+      }
+    } else if (syncMode === 'download') {
+      // 仅下载：远端有文件且与本地不一致（或本地缺失）才下载；不上传、不删任何一端。
+      if (remoteExists && (!localExists || localChanged || remoteChanged)) {
+        await download();
+      } else {
+        log(
+          'download',
+          item.key,
+          'skipped',
+          remoteExists ? '无需同步' : '远端无文件，仅下载模式跳过',
+        );
+      }
+    } else if (
+      localDeletion ||
+      markerExplicitDeletion ||
+      remoteDeletion ||
+      bothDeleted ||
+      tombstoneForCleanup
+    ) {
       await markDeleted();
-    } else if (localChanged && remoteChanged) {
+    } else if (abandonedRemoteSizeMismatch || (localChanged && remoteChanged)) {
       const conflict: WebDavConflictItem = {
         // 冲突必须归属检出它的 profile：resolve 用该 profile 的服务器/凭据
         // 收敛，跨 profile 错配会把本地内容上传到错误的服务器。
@@ -889,7 +1271,17 @@ export const syncWebDavSelection = async (
     } else if (!localExists && remoteExists) {
       await download();
     } else if (localChanged && !remoteChanged) {
-      await upload();
+      if (isLibraryJsonItem(item.key) && remoteExists) {
+        // 书库索引绝不整体覆盖远端：旧版本写入的本地状态可能混有其他设备的
+        // local 指纹，会把未变的本地索引误判为变更；内容级合并既保留本地新条目，
+        // 也不会抹掉远端的其他设备新书与墓碑。
+        const merged = await mergeJson();
+        if (!merged) {
+          log('upload', item.key, 'skipped', 'library.json 合并不可用，已跳过本轮');
+        }
+      } else {
+        await upload();
+      }
     } else if (!localChanged && remoteChanged) {
       if (isLibraryJsonItem(item.key)) {
         // library.json 是书库索引而非普通文件：远端变化时做内容级合并
@@ -918,13 +1310,83 @@ export const syncWebDavSelection = async (
         // 服务器返回 ETag 即确认资源已落盘为该实体，无需再 PROPFIND 一次；
         // 服务器未返回 ETag（或原生流式上传不携带响应头）时退回 PROPFIND 验证。
         const putEtag = normalizeEtag(lastUploadResponse?.headers.get('etag'));
-        if (putEtag) {
+        // 兼容性取舍：部分 WebDAV 服务器不回 getcontentlength，此时远端大小未知，
+        // 只要 PROPFIND 已确认文件存在就视为上传成功，不因缺少大小而误判失败。
+        // 仅二进制上传（非 JSON）需要防截断校验：JSON 出网前会剥离设备字段，大小不可比。
+        const isBinaryUpload = completedTransfer === 'upload' && !isJsonPath(item.key);
+        const expectedSize = isBinaryUpload ? localFingerprint?.size : undefined;
+        if (putEtag && typeof expectedSize !== 'number') {
           nextRemote = { etag: putEtag };
         } else {
           const uploadedRemote = await readRemoteFingerprint(client, item.remotePath);
+          const uploadedSize =
+            uploadedRemote.kind === 'found' ? uploadedRemote.fingerprint?.size : undefined;
           if (uploadedRemote.kind !== 'found' || !uploadedRemote.fingerprint) {
             operationFailed = true;
             log('upload', item.key, 'failed', '上传后无法验证远端文件');
+            if (isBinaryUpload) {
+              // PUT 已返回 2xx：远端此刻就是本次写入的对象，只是无法确认内容完整
+              //（PROPFIND 瞬时 5xx 时远端甚至可能完好）。不删除远端，只广播
+              //「远端不可信」标记，阻止各设备把它下载回来；下一轮用本地副本重传。
+              // 坏远端指纹优先用 PUT 返回的 ETag（它就是本次写入对象的身份），
+              // 下一轮据此判断远端是否被其他设备改写。
+              markLocalAuthoritativeAfterFailedUpload(
+                state,
+                item.key,
+                baseEntry,
+                localFingerprint,
+                putEtag ? { etag: putEtag } : undefined,
+              );
+              stateDirty = true;
+            }
+          } else if (
+            typeof expectedSize === 'number' &&
+            typeof uploadedSize === 'number' &&
+            uploadedSize !== expectedSize
+          ) {
+            operationFailed = true;
+            log(
+              'upload',
+              item.key,
+              'failed',
+              '上传后远端文件大小不一致（本地 ' + expectedSize + '，远端 ' + uploadedSize + '）',
+            );
+            if (isBinaryUpload) {
+              // P0：远端已被本次 PUT 写坏（截断）。绝不 DELETE（可能误删好对象，
+              // 且对端会把"远端缺失"当成本地删除/重传旧版本）；写共享标记让所有
+              // 设备在修复前都拒绝下载这个对象（见函数注释）。
+              markLocalAuthoritativeAfterFailedUpload(
+                state,
+                item.key,
+                baseEntry,
+                localFingerprint,
+                uploadedRemote.fingerprint,
+              );
+              stateDirty = true;
+            }
+          } else if (
+            typeof expectedSize === 'number' &&
+            typeof uploadedSize !== 'number' &&
+            markerRepair
+          ) {
+            // P2：修复上传必须 fail-closed。服务器没回 contentLength 时，本次
+            // 修复是否完整写入无法证明——不能当校验通过清掉标记（那会让各设备
+            // 重新下载一个未验证的对象）。普通上传保持下方兼容语义。
+            operationFailed = true;
+            log(
+              'upload',
+              item.key,
+              'failed',
+              '修复上传后远端未返回大小，无法校验完整性，已保留「远端不可信」标记',
+            );
+            markLocalAuthoritativeAfterFailedUpload(
+              state,
+              item.key,
+              baseEntry,
+              localFingerprint,
+              uploadedRemote.fingerprint,
+            );
+            stateDirty = true;
           } else {
             nextRemote = uploadedRemote.fingerprint;
           }
@@ -948,7 +1410,9 @@ export const syncWebDavSelection = async (
         const updatedEntry: WebDavSyncStateEntry = {
           local: nextLocal,
           remote: nextRemote,
-          updatedAt: Date.now(),
+          // 单调递增：清除标记/改写标记的条目必须严格晚于原条目，否则同毫秒并列
+          // 合并会优先保留带标记的旧条目（见 mergeWebDavSyncStates）。
+          updatedAt: bumpUpdatedAt(baseEntry),
           remoteProbeAt: remoteProbeAt ?? Date.now(),
         };
         if (JSON.stringify(updatedEntry) !== JSON.stringify(baseEntry)) {
@@ -999,16 +1463,40 @@ export const syncWebDavSelection = async (
     callbacks?.onProgress?.({ ...progress });
   }
 
-  if (!options.dryRun && stateDirty) {
-    if (remoteStateRead.unknown) {
-      // 远端状态读取失败：本轮读到的"空状态"只是占位，stateDirty 必然为真，
-      // 但此刻写回远端会把合并结果（local-only 状态）覆盖上去，清掉其他设备
-      // 的指纹/墓碑。放弃本轮状态持久化（本地同样不写：它与"远端为空"的
-      // 假设绑定，单独落盘会让下一轮的合并基准失真），下轮同步重新探测收敛；
-      // 失败已在开头记入 failures。
-    } else {
+  // 共享状态发布视图（P1-5）：保留本轮未处理的其他设备条目，避免把它删掉；
+  // 也用同一视图判断是否需要写回，避免 stateDirty 恒真、每轮重写。
+  const publishState = buildSharedWebDavSyncPublishState(state, remoteState, removedKeys);
+  const sharedPublish = toSharedWebDavSyncState(publishState);
+  const sharedDirty = stateEntriesSignature(sharedPublish) !== stateEntriesSignature(remoteState);
+
+  if (!options.dryRun && (stateDirty || sharedDirty)) {
+    // 本地状态与共享状态解耦：本地是本设备私有基准（含「远端不可信」标记），
+    // 先无条件落盘，再尝试写共享状态。共享状态写入失败/被并发改写时，本轮成功
+    // 传输得到的本地基准与标记都不会丢，下一轮仍能据此判断。
+    if (!remoteStateRead.unknown) {
+      // 本地与共享状态的 updatedAt 保持一致：否则每次合并都会因为「共享更新」
+      // 让本地状态看起来是脏的，导致每轮重写（P1-5 的一部分）。
       state.updatedAt = Date.now();
-      const remoteStateResult = await writeRemoteState(client, profile, state);
+      publishState.updatedAt = Math.max(publishState.updatedAt, state.updatedAt);
+    }
+    try {
+      await writeLocalState(appService, toDeviceLocalWebDavSyncState(state));
+    } catch (error) {
+      log(
+        'upload',
+        getLocalSyncStatePath(),
+        'failed',
+        (error as Error).message || '写入本地同步状态失败',
+      );
+    }
+    if (remoteStateRead.unknown) {
+      // 远端状态读取失败：本轮读到的"空状态"只是占位，写回远端会把合并结果
+      // （local-only 状态）覆盖上去，清掉其他设备的指纹/墓碑。放弃本轮远端状态
+      // 持久化（本地已落盘，保护标记与基准都不丢）。
+    } else {
+      // writeRemoteState 内部还会重读并做条目级合并（并发保护）；removedKeys 在
+      // 每次合并后重新删除，避免被重读合并加回来。
+      const remoteStateResult = await writeRemoteState(client, profile, publishState, removedKeys);
       if (!remoteStateResult.ok) {
         log(
           'upload',
@@ -1016,8 +1504,6 @@ export const syncWebDavSelection = async (
           'failed',
           remoteStateResult.error || '写入远端同步状态失败',
         );
-      } else {
-        await writeLocalState(appService, state);
       }
     }
   }
@@ -1058,6 +1544,7 @@ const resolveConflictItem = async (
   profile: WebDavProfile,
   state: WebDavSyncStateV1,
   resolution: WebDavConflictResolution,
+  removedKeys?: Set<string>,
 ): Promise<WebDavConflictResolutionResult> => {
   const fail = (message: string): WebDavConflictResolutionResult => ({
     ...resolution,
@@ -1077,19 +1564,66 @@ const resolveConflictItem = async (
   } catch (error) {
     return fail((error as Error).message || '本地文件读取失败');
   }
+
+  const base = state.entries[resolution.path];
+  let markerEntry = base && hasLocalAuthoritativeMarker(base) ? base : undefined;
+
   const remoteProbe = await readRemoteFingerprint(client, remotePath);
   if (remoteProbe.kind === 'unknown') {
     return fail(`远端探测失败（${remoteProbe.error || remoteProbe.status || '未知错误'}）`);
   }
   const remoteFingerprint = remoteProbe.kind === 'found' ? remoteProbe.fingerprint : undefined;
 
+  // P1-1：与自动同步同一规则——修复前先比对探测到的远端与标记时记录的坏对象。
+  // 远端已不是那个坏对象（其他设备已校验修复/改写，或对象已删除）→ 标记前提
+  // 消失：放弃标记（本地与共享状态都会落盘）后走正常解决流程。此时 keep:'remote'
+  // 不再被拒；同轮先 keep:'remote' 成功收敛后，后续 keep:'local' 会命中下方收敛
+  // 短路，不会用旧副本覆盖已校验的修复。
+  if (markerEntry) {
+    const markedRemote = markerEntry.localAuthoritativeRemote;
+    const remoteStillMarkedBad =
+      remoteProbe.kind === 'found' &&
+      !!markedRemote &&
+      areRemoteFingerprintsEqual(remoteFingerprint, markedRemote);
+    if (remoteProbe.kind === 'missing' || (!!markedRemote && !remoteStillMarkedBad)) {
+      abandonLocalAuthoritativeMarker(state, resolution.path, markerEntry, removedKeys);
+      markerEntry = undefined;
+    }
+  }
+
+  // 「远端不可信」标记仍存续（远端仍是标记时记录的坏对象，或标记缺少坏远端
+  // 指纹而无法证明已被修复；标记永不自动过期）：
+  // - keep:'remote' 一律拒绝：绝不下载不可信的远端对象；
+  // - keep:'local' 允许，但必须走下方上传后校验；上传权限与自动同步一致：
+  //   窗口内只有标记方，窗口过后任何有本地副本的设备。
+  if (markerEntry) {
+    if (resolution.keep === 'remote') {
+      return fail(
+        '远端副本不可信（上传校验未通过），标记存续期间禁止下载，请等待标记方修复或保持本地重传',
+      );
+    }
+    if (!localFingerprint) {
+      return fail('远端副本不可信（上传校验未通过），本地无副本可供修复，已拒绝');
+    }
+    if (
+      isLocalAuthoritativeOwnerOnly(markerEntry.localAuthoritativeAt) &&
+      !isLocalAuthoritativeOwner(markerEntry, localFingerprint)
+    ) {
+      return fail('远端副本不可信（上传校验未通过），只有标记方可以上传修复，已拒绝本次手动解决');
+    }
+  }
+
   // 收敛检查：两端指纹已与状态记录一致 → 冲突已被（可能在本轮解决前由
   // 其他设备）解决，无需再传输，直接视为已解决。
-  const base = state.entries[resolution.path];
+  // unverified 的 local 指纹未经本设备校验（旧版本地状态可能混有其它设备的
+  // 配对），不能作为"已收敛"的证据，按无基准处理。
+  // 标记存续期间不能走收敛短路：标记方需要真的重传一次并校验，标记才会被清除。
+  const baseLocal = base && !base.unverified ? base.local : undefined;
   if (
+    !markerEntry &&
     localFingerprint &&
     remoteFingerprint &&
-    areLocalFingerprintsEqual(localFingerprint, base?.local) &&
+    areLocalFingerprintsEqual(localFingerprint, baseLocal) &&
     areRemoteFingerprintsEqual(remoteFingerprint, base?.remote)
   ) {
     return { ...resolution, ok: true };
@@ -1105,18 +1639,72 @@ const resolveConflictItem = async (
     });
     if (!put.ok) return fail(put.error || '上传失败');
     const putEtag = normalizeEtag(put.headers.get('etag'));
-    let nextRemote: WebDavSyncStateRemoteFingerprint | undefined = putEtag
-      ? { etag: putEtag }
-      : undefined;
-    if (!nextRemote) {
+    // 上传后校验对**所有** keep:'local' 生效（不只在标记分支）：PUT 2xx 不代表
+    // 远端对象完整，截断上传同样返回 2xx。二进制按大小比对；不一致或无法验证时
+    // 写「远端不可信」标记并返回失败，其他设备不会再把截断对象下载回去。
+    const expectedSize = !isJsonPath(localPath) ? localFingerprint.size : undefined;
+    if (typeof expectedSize === 'number') {
       const verify = await readRemoteFingerprint(client, remotePath);
-      if (verify.kind !== 'found') return fail('上传后无法验证远端文件');
-      nextRemote = verify.fingerprint;
+      if (verify.kind !== 'found' || !verify.fingerprint) {
+        markLocalAuthoritativeAfterFailedUpload(
+          state,
+          resolution.path,
+          state.entries[resolution.path] ?? {},
+          localFingerprint,
+          putEtag ? { etag: putEtag } : undefined,
+        );
+        return fail('上传后无法验证远端文件，已标记远端不可信');
+      }
+      if (typeof verify.fingerprint.size === 'number' && verify.fingerprint.size !== expectedSize) {
+        markLocalAuthoritativeAfterFailedUpload(
+          state,
+          resolution.path,
+          state.entries[resolution.path] ?? {},
+          localFingerprint,
+          verify.fingerprint,
+        );
+        return fail(
+          `上传后远端文件大小不一致（本地 ${expectedSize}，远端 ${verify.fingerprint.size}），已标记远端不可信`,
+        );
+      }
+      if (typeof verify.fingerprint.size !== 'number' && markerEntry) {
+        // P2：修复上传（标记存续）时服务器没回 contentLength → 无法证明修复
+        // 已完整写入，必须 fail-closed 保留标记，不能当校验通过。
+        markLocalAuthoritativeAfterFailedUpload(
+          state,
+          resolution.path,
+          state.entries[resolution.path] ?? {},
+          localFingerprint,
+          verify.fingerprint,
+        );
+        return fail('修复上传后远端未返回大小，无法校验完整性，已保留「远端不可信」标记');
+      }
+      state.entries[resolution.path] = {
+        local: localFingerprint,
+        remote: verify.fingerprint,
+        updatedAt: bumpUpdatedAt(base),
+        remoteProbeAt: Date.now(),
+      };
+      return { ...resolution, ok: true };
+    }
+    // JSON：出网前会剥离设备字段、大小不可比；ETag 或 PROPFIND 确认存在即可。
+    if (!putEtag) {
+      const verify = await readRemoteFingerprint(client, remotePath);
+      if (verify.kind !== 'found' || !verify.fingerprint) {
+        return fail('上传后无法验证远端文件');
+      }
+      state.entries[resolution.path] = {
+        local: localFingerprint,
+        remote: verify.fingerprint,
+        updatedAt: bumpUpdatedAt(base),
+        remoteProbeAt: Date.now(),
+      };
+      return { ...resolution, ok: true };
     }
     state.entries[resolution.path] = {
       local: localFingerprint,
-      remote: nextRemote,
-      updatedAt: Date.now(),
+      remote: { etag: putEtag },
+      updatedAt: bumpUpdatedAt(base),
       remoteProbeAt: Date.now(),
     };
     return { ...resolution, ok: true };
@@ -1135,7 +1723,7 @@ const resolveConflictItem = async (
   state.entries[resolution.path] = {
     local: nextLocal,
     remote: remoteProbe.fingerprint,
-    updatedAt: Date.now(),
+    updatedAt: bumpUpdatedAt(base),
     remoteProbeAt: Date.now(),
   };
   return { ...resolution, ok: true };
@@ -1161,36 +1749,58 @@ export const resolveWebDavConflicts = async (
     allowInsecureHttp: profile.allowInsecureHttp,
   });
 
-  const localState = await readLocalState(appService);
+  // 与 syncWebDavSelection 同一规则：旧版本地状态先升级成 unverified，避免本轮
+  // 把混入的外设备指纹当成本设备基准收敛（也不会把 localFormat 2 直接盖在未校验
+  // 的旧条目上）。
+  const localState = upgradeLegacyLocalState(await readLocalState(appService));
   const remoteStateRead = await readRemoteState(client);
+  if (remoteStateRead.unknown) {
+    // fail-closed：远端同步状态读不到时，无法判断远端对象是不是被写坏/截断的那一个
+    //（也看不到其他设备发布的「远端不可信」标记）。在**任何传输之前**整体拒绝，
+    // 不做 PROPFIND、不读写远端文件、也不改状态。
+    return resolutions.map((resolution) => ({
+      ...resolution,
+      ok: false,
+      message: '读取远端同步状态失败，无法确认远端副本可信，已拒绝本次冲突解决',
+    }));
+  }
   const remoteState = remoteStateRead.state;
-  const state = mergeWebDavSyncStates(localState, remoteState);
+  const state = buildDeviceWebDavSyncBase(localState, remoteState);
   const entriesBefore = JSON.stringify(state.entries);
+  // 放弃标记后只剩 updatedAt 的空条目会被移除：发布视图里也必须一并删掉，
+  // 否则写入前重读合并会把共享状态里的旧标记条目又加回来（P2）。
+  const removedKeys = new Set<string>();
 
   const results: WebDavConflictResolutionResult[] = [];
   for (const resolution of resolutions) {
-    results.push(await resolveConflictItem(appService, client, profile, state, resolution));
+    // 标记条目的拒绝规则（keep:'remote' 永久禁止、keep:'local' 按上传权限）由
+    // resolveConflictItem 统一处理，这里不再前置跳过。
+    results.push(
+      await resolveConflictItem(appService, client, profile, state, resolution, removedKeys),
+    );
   }
 
   if (JSON.stringify(state.entries) !== entriesBefore) {
-    if (remoteStateRead.unknown) {
-      // 读取远端状态失败（非 404）：本轮的合并状态建立在"远端为空"的占位
-      // 假设上，写回会清掉其他设备的指纹/墓碑。与下方"写入状态失败"同语义：
-      // 传输已生效但状态未收敛，如实上报失败（可重试，下一轮重新检出）。
-      return results.map((r) =>
-        r.ok ? { ...r, ok: false, message: '读取同步状态失败，请重试' } : r,
-      );
-    }
     state.updatedAt = Date.now();
-    const remoteStateResult = await writeRemoteState(client, profile, state);
+    // P0：先无条件落盘本地状态，再尝试写共享状态。共享写可能失败（500/412/
+    // 网络），但本地基准与「远端不可信」标记必须保住：否则一次截断上传留下的
+    // 标记会随共享写失败一起丢失，其他设备下一轮就会把截断对象下载回来。
+    // 共享写失败只影响跨设备传播，不能丢本地保护状态。
+    try {
+      await writeLocalState(appService, toDeviceLocalWebDavSyncState(state));
+    } catch {
+      // 本地写失败不阻止共享写：标记仍能经共享状态到达其他设备。
+    }
+    const remoteStateResult = await writeRemoteState(client, profile, state, removedKeys);
     if (!remoteStateResult.ok) {
-      // 传输已生效但状态未持久化：下一轮同步会重新探测并可能再次报冲突
-      // （可重试、无数据丢失）——如实上报而非谎报已收敛。
+      // 传输已生效但共享状态未持久化：下一轮同步会重新探测并可能再次报冲突
+      // （可重试、无数据丢失）——如实上报而非谎报已收敛。本地保护状态已落盘。
       return results.map((r) =>
-        r.ok ? { ...r, ok: false, message: '写入同步状态失败，请重试' } : r,
+        r.ok
+          ? { ...r, ok: false, message: '写入远端同步状态失败（本地保护状态已保存），请重试' }
+          : r,
       );
     }
-    await writeLocalState(appService, state);
   }
   return results;
 };
