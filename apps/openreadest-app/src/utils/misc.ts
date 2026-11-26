@@ -25,7 +25,8 @@ export const makeSafeFilename = (filename: string, replacement = '_') => {
   let utf8Bytes = encoder.encode(safeName);
 
   while (utf8Bytes.length > maxFilenameBytes) {
-    safeName = safeName.slice(0, -1);
+    // Slice by code point: slicing UTF-16 code units can leave a lone surrogate.
+    safeName = Array.from(safeName).slice(0, -1).join('');
     utf8Bytes = encoder.encode(safeName);
   }
 

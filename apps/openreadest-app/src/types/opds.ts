@@ -29,6 +29,12 @@ export interface OPDSFeed {
   metadata: {
     title?: string;
     subtitle?: string;
+    /** OpenSearch `totalResults`（foliate 映射为 numberOfItems）。 */
+    numberOfItems?: number;
+    /** OpenSearch `itemsPerPage`。 */
+    itemsPerPage?: number;
+    /** 由 OpenSearch `startIndex` / `itemsPerPage` 推导出的页码。 */
+    currentPage?: number;
   };
   links: OPDSLink[];
   navigation?: OPDSNavigationItem[];
@@ -41,6 +47,8 @@ export interface OPDSPublication {
   metadata: {
     title: string;
     subtitle?: string;
+    /** Atom `<id>`；foliate 会把它写进 `metadata.id`。 */
+    id?: string;
     author?: OPDSPerson[];
     description?: string;
     contributor?: OPDSPerson[];
@@ -70,6 +78,8 @@ export interface OPDSLink {
   href: string;
   type?: string;
   title?: string;
+  /** Original provider format (e.g. `rtf`), used when MIME cannot identify it. */
+  format?: string;
   properties: {
     price?: {
       currency: string;

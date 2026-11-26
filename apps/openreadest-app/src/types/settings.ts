@@ -4,6 +4,7 @@ import { CustomTexture } from '@/styles/textures';
 import { HighlightColor, HighlightStyle, ViewSettings } from './book';
 import { OPDSCatalog } from './opds';
 import type { ImportedDictionary } from '@/services/dictionaries/types';
+import type { BookSourceRecord } from '@/services/bookSources/types';
 
 export type ThemeType = 'light' | 'dark' | 'auto';
 export type LibraryViewModeType = 'grid' | 'list';
@@ -80,6 +81,8 @@ export interface SystemSettings {
   customTextures: CustomTexture[];
   customDictionaries: ImportedDictionary[];
   opdsCatalogs: OPDSCatalog[];
+  /** 用户注册的通用 JSON 书源；缺省视为空数组（旧设置无需迁移）。 */
+  bookSources?: BookSourceRecord[];
 
   kosync: KOSyncSettings;
 

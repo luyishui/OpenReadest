@@ -7,6 +7,9 @@ import {
 } from '@/services/environment';
 import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
 import { READEST_OPDS_USER_AGENT } from '@/services/constants';
+import { makeSafeFilename } from '@/utils/misc';
+import { isLanAddress } from '@/utils/network';
+import { markProxyAuth, moveSensitiveHeadersToProxy } from './proxyHeaders';
 
 const OPDS_PROXY_URL = `${getAPIBaseUrl()}/opds/proxy`;
 const NODE_OPDS_PROXY_URL = `${getNodeAPIBaseUrl()}/opds/proxy`;
@@ -212,10 +215,13 @@ export const probeAuth = async (
 
   // Probe with HEAD request
   const fetch = isTauriAppPlatform() ? tauriFetch : window.fetch;
+  const danger = shouldSkipTlsVerification(cleanUrl)
+    ? { acceptInvalidCerts: true, acceptInvalidHostnames: true }
+    : undefined;
   const res = await fetch(fetchURL, {
     method: 'HEAD',
     headers,
-    danger: { acceptInvalidCerts: true, acceptInvalidHostnames: true },
+    ...(danger ? { danger } : {}),
   });
 
   // Check if authentication is required
@@ -245,6 +251,18 @@ export const probeAuth = async (
   return createBasicAuth(finalUsername, finalPassword);
 };
 
+const sanitizeProbedFilename = (value: string): string => {
+  let decoded = value;
+  try {
+    decoded = decodeURIComponent(value);
+  } catch {
+    // Some servers send a raw `%`; keep the original instead of failing the download.
+  }
+  const basename = decoded.split(/[\\/]/).pop() ?? '';
+  const safe = makeSafeFilename(basename);
+  return safe === '.' || safe === '..' ? '' : safe;
+};
+
 export const probeFilename = async (headers: Record<string, string>) => {
   const contentDisposition = headers['content-disposition'];
   if (contentDisposition) {
@@ -252,16 +270,39 @@ export const probeFilename = async (headers: Record<string, string>) => {
       /filename\*\s*=\s*(?:utf-8|UTF-8)'[^']*'([^;\s]+)/i,
     );
     if (extendedMatch?.[1]) {
-      return decodeURIComponent(extendedMatch[1]);
+      return sanitizeProbedFilename(extendedMatch[1]);
+    }
+
+    // Quoted filenames may contain spaces; the unquoted regex stops at them.
+    const quotedMatch =
+      contentDisposition.match(/filename\s*=\s*"([^"]*)"/i) ??
+      contentDisposition.match(/filename\s*=\s*'([^']*)'/i);
+    if (quotedMatch?.[1]) {
+      return sanitizeProbedFilename(quotedMatch[1]);
     }
 
     const plainMatch = contentDisposition.match(/filename\s*=\s*["']?([^"';\s]+)["']?/i);
     if (plainMatch?.[1]) {
-      return decodeURIComponent(plainMatch[1]);
+      return sanitizeProbedFilename(plainMatch[1]);
     }
   }
 
   return '';
+};
+
+/**
+ * Self-signed certificates are common on LAN OPDS servers, but public HTTPS
+ * (especially Z-Library logins and JSON API keys) must keep TLS verification.
+ */
+export const shouldSkipTlsVerification = (url: string): boolean => {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:') return false;
+    const hostname = parsed.hostname.toLowerCase();
+    return isLanAddress(url) || hostname === '[::1]' || hostname.endsWith('.local');
+  } catch {
+    return false;
+  }
 };
 
 /**
@@ -289,13 +330,21 @@ export const fetchWithAuth = async (
     Accept: 'application/atom+xml, application/xml, text/xml, */*',
     ...(options.headers as Record<string, string>),
   };
+  if (useProxy) {
+    moveSensitiveHeadersToProxy(headers);
+    markProxyAuth(headers);
+  }
+
+  const danger = shouldSkipTlsVerification(cleanUrl)
+    ? { acceptInvalidCerts: true, acceptInvalidHostnames: true }
+    : undefined;
 
   const fetch = isTauriAppPlatform() ? tauriFetch : window.fetch;
   let res = await fetch(fetchURL, {
     ...options,
     method: options.method || 'GET',
     headers,
-    danger: { acceptInvalidCerts: true, acceptInvalidHostnames: true },
+    ...(danger ? { danger } : {}),
   });
 
   // Handle authentication if needed
@@ -323,7 +372,7 @@ export const fetchWithAuth = async (
           ...options,
           method: options.method || 'GET',
           headers: useProxy ? headers : { ...headers, Authorization: authHeader },
-          danger: { acceptInvalidCerts: true, acceptInvalidHostnames: true },
+          ...(danger ? { danger } : {}),
         });
       }
     }

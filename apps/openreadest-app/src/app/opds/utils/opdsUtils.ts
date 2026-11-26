@@ -70,7 +70,8 @@ export const parseMediaType = (str?: string) => {
 
 export const isSearchLink = (link: OPDSLink): boolean => {
   const rels = Array.isArray(link.rel) ? link.rel : [link.rel || ''];
-  return rels.includes('search') && (link.type === MIME.OPENSEARCH || link.type === MIME.ATOM);
+  const mediaType = parseMediaType(link.type)?.mediaType;
+  return rels.includes('search') && (mediaType === MIME.OPENSEARCH || mediaType === MIME.ATOM);
 };
 
 export const resolveURL = (url: string, relativeTo: string): string => {

@@ -35,8 +35,14 @@ import {
   probeAuth,
   needsProxy,
   probeFilename,
+  shouldSkipTlsVerification,
 } from './utils/opdsReq';
 import { READEST_OPDS_USER_AGENT } from '@/services/constants';
+import {
+  buildDownloadFilename,
+  createDownloadToken,
+  safeDecodeURIComponent,
+} from '@/services/opds/downloadFilename';
 import { FeedView } from './components/FeedView';
 import { PublicationView } from './components/PublicationView';
 import { SearchView } from './components/SearchView';
@@ -436,42 +442,59 @@ export default function BrowserPage() {
             }
           }
 
-          const pathname = decodeURIComponent(new URL(url).pathname);
-          const ext = getFileExtFromMimeType(parsed?.mediaType) || getFileExtFromPath(pathname);
+          const pathname = safeDecodeURIComponent(new URL(url).pathname);
+          const ext = (
+            getFileExtFromMimeType(parsed?.mediaType) || getFileExtFromPath(pathname)
+          ).replace(/^\./, '');
           const basename = pathname.replaceAll('/', '_');
-          const filename = ext ? `${basename}.${ext}` : basename;
-          let dstFilePath = await appService?.resolveFilePath(filename, 'Cache');
+          const downloadToken = createDownloadToken();
+          const filename = buildDownloadFilename(basename, ext);
+          await appService.createDir(downloadToken, 'Cache').catch(() => undefined);
+          let dstFilePath = await appService.resolveFilePath(
+            `${downloadToken}/${filename}`,
+            'Cache',
+          );
           console.log('Downloading to:', url, dstFilePath);
 
-          const responseHeaders = await downloadFile({
-            appService,
-            dst: dstFilePath,
-            cfp: '',
-            url: downloadUrl,
-            headers,
-            singleThreaded: true,
-            skipSslVerification: true,
-            onProgress,
-          });
-          const probedFilename = await probeFilename(responseHeaders);
-          if (probedFilename) {
-            const newFilePath = await appService?.resolveFilePath(probedFilename, 'Cache');
-            await appService?.copyFile(dstFilePath, newFilePath, 'None');
-            await appService?.deleteFile(dstFilePath, 'None');
-            console.log('Renamed downloaded file to:', newFilePath);
-            dstFilePath = newFilePath;
-          }
+          try {
+            const responseHeaders = await downloadFile({
+              appService,
+              dst: dstFilePath,
+              cfp: '',
+              url: downloadUrl,
+              headers,
+              singleThreaded: true,
+              skipSslVerification: shouldSkipTlsVerification(url),
+              onProgress,
+            });
+            const probedFilename = await probeFilename(responseHeaders);
+            if (probedFilename) {
+              const newFilePath = await appService.resolveFilePath(
+                `${downloadToken}/${buildDownloadFilename(probedFilename, ext)}`,
+                'Cache',
+              );
+              if (newFilePath !== dstFilePath) {
+                await appService.copyFile(dstFilePath, newFilePath, 'None');
+                await appService.deleteFile(dstFilePath, 'None');
+                console.log('Renamed downloaded file to:', newFilePath);
+                dstFilePath = newFilePath;
+              }
+            }
 
-          const { library, setLibrary } = useLibraryStore.getState();
-          const book = await appService.importBook(dstFilePath, library);
-          if (user && book && !book.uploadedAt && settings.autoUpload) {
-            setTimeout(() => {
-              transferManager.queueUpload(book);
-            }, 3000);
+            const { library, setLibrary } = useLibraryStore.getState();
+            const book = await appService.importBook(dstFilePath, library);
+            if (user && book && !book.uploadedAt && settings.autoUpload) {
+              setTimeout(() => {
+                transferManager.queueUpload(book);
+              }, 3000);
+            }
+            setLibrary(library);
+            appService.saveLibraryBooks(library);
+            return book;
+          } finally {
+            await appService.deleteFile(dstFilePath, 'None').catch(() => undefined);
+            await appService.deleteDir(downloadToken, 'Cache', true).catch(() => undefined);
           }
-          setLibrary(library);
-          appService.saveLibraryBooks(library);
-          return book;
         }
       } catch (e) {
         console.error('Download error:', e);
@@ -514,7 +537,7 @@ export default function BrowserPage() {
           cfp: '',
           url: downloadUrl,
           singleThreaded: true,
-          skipSslVerification: true,
+          skipSslVerification: shouldSkipTlsVerification(url),
           headers,
         });
         return await appService.getImageURL(cachedPath);
