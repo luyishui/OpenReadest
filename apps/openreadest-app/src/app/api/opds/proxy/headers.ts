@@ -16,6 +16,11 @@ export const NON_FORWARDED_REQUEST_HEADERS: Record<string, true> = {
   forwarded: true,
   'x-real-ip': true,
   'accept-language': true,
+  // The proxy has no shared cache for upstream covers. Forwarding these makes
+  // the CDN answer 304 with no body, which the proxy cannot relay as an image;
+  // strip them so the upstream always returns a fresh 200 response.
+  'if-none-match': true,
+  'if-modified-since': true,
 };
 
 const NON_FORWARDED_REQUEST_HEADER_PREFIXES = [

@@ -2,7 +2,15 @@
 
 import clsx from 'clsx';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { PiCheck, PiDownloadSimple, PiGlobe, PiWarningCircle } from 'react-icons/pi';
+import {
+  PiArrowClockwise,
+  PiCaretRight,
+  PiCheck,
+  PiDownloadSimple,
+  PiGlobe,
+  PiSlidersHorizontal,
+  PiWarningCircle,
+} from 'react-icons/pi';
 
 import { CachedImage } from '@/components/CachedImage';
 import { useEnv } from '@/context/EnvContext';
@@ -11,6 +19,7 @@ import { getFileExtFromMimeType } from '@/libs/document';
 import { searchBookSources, UnifiedSourceHit } from '@/services/bookSources/search';
 import { getProvider } from '@/services/bookSources/registry';
 import { BookSourceRecord, SourceItem } from '@/services/bookSources/types';
+import { isWebAppPlatform } from '@/services/environment';
 import {
   downloadProviderBook,
   downloadSourceBook,
@@ -21,6 +30,7 @@ import { useLibraryStore } from '@/store/libraryStore';
 import { Book } from '@/types/book';
 import { REL, OPDSCatalog, OPDSLink, OPDSPublication } from '@/types/opds';
 import { parseMediaType, resolveURL } from '@/app/opds/utils/opdsUtils';
+import { getProxiedURL } from '@/app/opds/utils/opdsReq';
 import { SourceBookDetail } from './SourceBookDetail';
 
 interface OnlineSourceViewProps {
@@ -61,6 +71,20 @@ const normalizeAuthor = (value: string) =>
     .toLowerCase()
     .replace(/[\s\-—_:：·,，.。!！?？'"“”‘’()（）[\]【】]/g, '')
     .trim();
+
+const sourceHostname = (url?: string) => {
+  if (!url) return '';
+  try {
+    return new URL(url).hostname.replace(/^www\./, '');
+  } catch {
+    return url;
+  }
+};
+
+const sourceDisplayName = (name: string | undefined, url: string | undefined) =>
+  name?.trim() || sourceHostname(url);
+
+const MAX_VISIBLE_SOURCE_NAMES = 4;
 
 const acquisitionLinks = (publication: OPDSPublication): OPDSLink[] =>
   (publication.links ?? []).filter((link) => {
@@ -196,8 +220,14 @@ export const OnlineSourceView: React.FC<OnlineSourceViewProps> = ({
   );
   const enabledSources = useMemo(
     () => [
-      ...enabledCatalogs.map((catalog) => ({ id: catalog.id, name: catalog.name })),
-      ...enabledBookSources.map((source) => ({ id: source.id, name: source.displayName })),
+      ...enabledCatalogs.map((catalog) => ({
+        id: catalog.id,
+        name: sourceDisplayName(catalog.name, catalog.url),
+      })),
+      ...enabledBookSources.map((source) => ({
+        id: source.id,
+        name: sourceDisplayName(source.displayName, source.values['baseUrl']),
+      })),
     ],
     [enabledCatalogs, enabledBookSources],
   );
@@ -495,23 +525,42 @@ export const OnlineSourceView: React.FC<OnlineSourceViewProps> = ({
               {_('{{count}} enabled', { count: enabledSources.length })}
             </span>
           </div>
-          <div className='flex flex-wrap gap-2'>
-            {enabledSources.length > 0 ? (
-              enabledSources.map((source) => (
+          {enabledSources.length > 0 ? (
+            <div className='flex flex-wrap items-center gap-1.5'>
+              {enabledSources.slice(0, MAX_VISIBLE_SOURCE_NAMES).map((source) => (
                 <span
                   key={source.id}
-                  className='bg-base-100 text-base-content/70 rounded-full px-2.5 py-1 text-xs'
+                  title={source.name}
+                  className='bg-base-100/80 text-base-content/70 max-w-[200px] truncate rounded-full px-2.5 py-1 text-xs'
                 >
                   {source.name}
                 </span>
-              ))
-            ) : (
-              <span className='text-base-content/50 text-xs'>{_('No sources enabled')}</span>
-            )}
+              ))}
+              {enabledSources.length > MAX_VISIBLE_SOURCE_NAMES && (
+                <span className='bg-base-100/80 text-base-content/50 rounded-full px-2.5 py-1 text-xs'>
+                  +{enabledSources.length - MAX_VISIBLE_SOURCE_NAMES}
+                </span>
+              )}
+            </div>
+          ) : (
+            <span className='text-base-content/50 text-xs'>{_('No sources enabled')}</span>
+          )}
+          <div className={clsx('mt-3 flex', isMobile ? 'w-full' : 'justify-end')}>
+            <button
+              type='button'
+              className={clsx(
+                'btn btn-outline btn-sm justify-between rounded-xl border-base-content/20 px-3 text-base-content sm:min-h-9 sm:justify-start sm:gap-2 sm:rounded-lg',
+                isMobile ? 'min-h-11 w-full' : 'w-auto',
+              )}
+              onClick={onManageSources}
+            >
+              <span className='flex items-center gap-2'>
+                <PiSlidersHorizontal className='h-4 w-4' />
+                {_('Manage sources')}
+              </span>
+              <PiCaretRight className='h-4 w-4' />
+            </button>
           </div>
-          <button className='text-primary mt-3 text-xs hover:underline' onClick={onManageSources}>
-            {_('Manage sources')} ›
-          </button>
         </div>
       </div>
     </div>
@@ -550,7 +599,7 @@ export const OnlineSourceView: React.FC<OnlineSourceViewProps> = ({
         </div>
       )}
 
-      <div className='flex flex-wrap items-center gap-x-3 gap-y-1 px-4 pt-3 sm:px-6'>
+      <div className='flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-4 sm:px-6'>
         <h2 className='truncate text-base font-semibold'>
           {_('Search results for "{{query}}"', {
             query: pending ? trimmedQuery : finishedQuery,
@@ -582,20 +631,21 @@ export const OnlineSourceView: React.FC<OnlineSourceViewProps> = ({
       ) : (
         <div
           className={clsx(
-            'flex-grow overflow-y-auto px-4 pb-6 pt-3 sm:px-6',
-            isMobile ? 'space-y-2.5' : 'grid grid-cols-2 gap-3 xl:grid-cols-4',
+            'hide-scrollbar-mobile flex-grow overflow-y-auto px-4 pb-6 sm:px-6',
+            isMobile ? 'space-y-2.5 pt-0' : 'grid grid-cols-2 gap-3 pt-3 xl:grid-cols-4',
           )}
         >
           {items.map((item) => {
             const link = pickAcquisition(item.publication);
             const cover = coverLink(item.publication);
             const coverURL = cover ? resolveURL(cover.href, item.baseURL) : null;
+            const displayCoverURL =
+              coverURL && isWebAppPlatform() ? getProxiedURL(coverURL) : coverURL;
             const status = transfers[buildTransferKey(item.key, link)];
             const downloadedThis = status?.state === 'done';
             const normalizedTitle = normalizeTitle(item.publication.metadata?.title ?? '');
             const titleMatched = !!normalizedTitle && shelfTitles.has(normalizedTitle);
             const alreadyInShelf = downloadedThis || titleMatched;
-            const compactAction = isMobile && alreadyInShelf;
             const format = formatLabel(link);
 
             return (
@@ -628,9 +678,9 @@ export const OnlineSourceView: React.FC<OnlineSourceViewProps> = ({
                       isMobile ? 'h-[84px] w-14' : 'h-[92px] w-16',
                     )}
                   >
-                    {coverURL ? (
+                    {displayCoverURL ? (
                       <CachedImage
-                        src={coverURL}
+                        src={displayCoverURL}
                         alt={item.publication.metadata?.title ?? ''}
                         fill
                         sizes='96px'
@@ -679,16 +729,13 @@ export const OnlineSourceView: React.FC<OnlineSourceViewProps> = ({
 
                 <div
                   className={clsx(
-                    'flex shrink-0',
-                    isMobile
-                      ? alreadyInShelf
-                        ? 'flex-col items-end gap-1.5'
-                        : 'items-center'
-                      : 'items-start',
+                    'flex shrink-0 self-end',
+                    !isMobile && 'items-center gap-2',
+                    isMobile && alreadyInShelf && 'flex-col items-end gap-1.5',
                   )}
                 >
                   {alreadyInShelf && (
-                    <span className='border-success/40 text-success flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs'>
+                    <span className='border-success/40 text-success flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs'>
                       <PiCheck className='h-3.5 w-3.5' />
                       {_('In library')}
                     </span>
@@ -697,9 +744,8 @@ export const OnlineSourceView: React.FC<OnlineSourceViewProps> = ({
                     <button
                       type='button'
                       className={clsx(
-                        'btn btn-sm rounded-lg',
-                        alreadyInShelf ? 'btn-outline' : 'btn-neutral',
-                        compactAction && 'btn-square',
+                        'btn btn-ghost btn-sm btn-square rounded-lg text-base-content/60 hover:text-base-content',
+                        'h-11 min-h-11 w-11 sm:h-8 sm:min-h-8 sm:w-8',
                         status?.state === 'downloading' && 'btn-disabled',
                       )}
                       onClick={() => handleDownload(item, link)}
@@ -719,13 +765,13 @@ export const OnlineSourceView: React.FC<OnlineSourceViewProps> = ({
                             : _('Download')
                       }
                     >
-                      <PiDownloadSimple className='h-4 w-4' />
-                      {!compactAction &&
-                        (status?.state === 'downloading'
-                          ? `${status.progress}%`
-                          : status?.state === 'error'
-                            ? _('Retry')
-                            : _('Download'))}
+                      {status?.state === 'downloading' ? (
+                        <span className='loading loading-spinner loading-xs' />
+                      ) : status?.state === 'error' ? (
+                        <PiArrowClockwise className='h-4 w-4' />
+                      ) : (
+                        <PiDownloadSimple className='h-4 w-4' />
+                      )}
                     </button>
                   )}
                 </div>

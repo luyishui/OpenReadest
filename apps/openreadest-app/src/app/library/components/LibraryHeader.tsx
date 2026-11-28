@@ -263,21 +263,21 @@ const LibraryHeader: React.FC<LibraryHeaderProps> = ({
                   </span>
                 }
               >
-                <Menu className='dropdown-content bg-base-100 rounded-box start-0 z-[1] mt-2 w-max min-w-[136px] max-w-[calc(100vw-2rem)] !p-1 shadow no-triangle'>
+                <Menu className='dropdown-content bg-base-100 rounded-box start-0 z-[1] mt-2 w-[63px] min-w-0 max-w-[calc(100vw-2rem)] !p-1 shadow no-triangle'>
                   <MenuItem
-                    label={_('My Bookshelf')}
+                    label={_('Shelf')}
                     transient
                     noIcon
-                    buttonClass='!min-h-10 !py-1.5'
-                    labelClass='text-sm'
+                    buttonClass='!min-h-11 !py-1 sm:!min-h-8'
+                    labelClass='!mx-1 !text-center !text-sm sm:!text-xs'
                     onClick={() => handleModeSwitch('shelf')}
                   />
                   <MenuItem
-                    label={_('Online Sources')}
+                    label={_('Sources')}
                     transient
                     noIcon
-                    buttonClass='!min-h-10 !py-1.5'
-                    labelClass='text-sm'
+                    buttonClass='!min-h-11 !py-1 sm:!min-h-8'
+                    labelClass='!mx-1 !text-center !text-sm sm:!text-xs'
                     onClick={() => handleModeSwitch('online')}
                   />
                 </Menu>

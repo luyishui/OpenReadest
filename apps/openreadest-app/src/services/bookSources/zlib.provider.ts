@@ -421,6 +421,11 @@ const searchBooks = async (
         : undefined;
     const format = asString('extension' in raw ? raw.extension : '').toLowerCase();
     const size = Number('filesize' in raw ? raw.filesize : NaN);
+    const description = asString('description' in raw ? raw.description : '');
+    const publisher = asString('publisher' in raw ? raw.publisher : '');
+    const published = asString('year' in raw ? raw.year : '');
+    const language = asString('language' in raw ? raw.language : '');
+    const pages = Number('pages' in raw ? raw.pages : NaN);
 
     items.push({
       id,
@@ -430,6 +435,11 @@ const searchBooks = async (
       ...(format ? { format } : {}),
       ...(Number.isFinite(size) && size > 0 ? { sizeBytes: size } : {}),
       ...(detailUrl ? { detailUrl } : {}),
+      ...(description ? { description } : {}),
+      ...(publisher ? { publisher } : {}),
+      ...(published ? { published } : {}),
+      ...(language ? { language } : {}),
+      ...(Number.isFinite(pages) && pages > 0 ? { pages } : {}),
     });
   }
 
@@ -479,12 +489,34 @@ export const zlibProvider: BookSourceProvider = {
           data && typeof data === 'object' && 'success' in data && Number(data.success) === 1;
         if (res.ok && success) {
           sessions.set(sessionKey(config.values), session);
+          // The session is already part of the saved source values; only a
+          // freshly minted session needs to be handed back to the manager.
           return { ok: true };
         }
-        return { ok: false, reason: messageOf(data) || `HTTP ${res.status}` };
+
+        const rejected =
+          res.status === 401 ||
+          res.status === 403 ||
+          (data &&
+            typeof data === 'object' &&
+            'success' in data &&
+            Number((data as { success?: unknown }).success) === 0);
+        if (!rejected) {
+          return { ok: false, reason: messageOf(data) || `HTTP ${res.status}` };
+        }
       }
-      await ensureSession(config);
-      return { ok: true };
+
+      // A stale saved session must not prevent a password login. Known
+      // Z-Library clients persist the session and only re-authenticate when
+      // the mirror explicitly rejects it.
+      const email = (config.values['email'] ?? '').trim();
+      const password = config.values['password'] ?? '';
+      if (!email || !password) {
+        return { ok: false, reason: 'Z-Library session expired; enter email and password again' };
+      }
+      const freshValues = { ...config.values, sessionUserId: '', sessionUserKey: '' };
+      const fresh = await ensureSession({ ...config, values: freshValues });
+      return { ok: true, session: fresh };
     } catch (error) {
       const reason = error instanceof BookSourceError ? error.message : 'Z-Library login failed';
       return { ok: false, reason };

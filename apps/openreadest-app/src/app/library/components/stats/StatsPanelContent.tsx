@@ -162,7 +162,7 @@ export const StatsPanelContent: React.FC<StatsPanelContentProps> = ({
         ref={scrollRef}
         data-testid='stats-scroll'
         className={clsx(
-          'min-h-0 flex-1 overflow-y-auto',
+          'themed-scrollbar min-h-0 flex-1 overflow-y-auto',
           isMobile ? 'px-4 pb-[34px] pt-2' : 'px-4 pb-4',
         )}
       >

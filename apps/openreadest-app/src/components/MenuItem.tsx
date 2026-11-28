@@ -56,7 +56,7 @@ const MenuItem: React.FC<MenuItemProps> = ({
   const buttonContent = (
     <>
       <div className='flex w-full items-center justify-between'>
-        <div className='flex min-w-0 items-center'>
+        <div className='flex min-w-0 flex-1 items-center'>
           {!noIcon && (
             <span style={{ minWidth: `${iconSize}px` }}>
               {typeof IconType === 'function' ? (

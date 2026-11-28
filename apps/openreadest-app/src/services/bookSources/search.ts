@@ -49,6 +49,11 @@ const toPublication = (item: SourceItem): OPDSPublication => {
       title: item.title,
       identifier: item.id,
       author: item.authors.map((name) => ({ name, links: [] })),
+      ...(item.description ? { description: item.description } : {}),
+      ...(item.publisher ? { publisher: item.publisher } : {}),
+      ...(item.published ? { published: item.published } : {}),
+      ...(item.language ? { language: item.language } : {}),
+      ...(item.pages ? { numberOfPages: item.pages } : {}),
     },
     links: [link],
     images: item.coverUrl

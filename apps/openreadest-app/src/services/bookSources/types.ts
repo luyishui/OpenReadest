@@ -9,7 +9,10 @@ export interface BookSourceProvider {
     type: 'url' | 'text' | 'password';
     required: boolean;
   }>;
-  validate(config: BookSourceConfig): Promise<{ ok: true } | { ok: false; reason: string }>;
+  validate(config: BookSourceConfig): Promise<
+    | { ok: true; session?: { userId: string; userKey: string } }
+    | { ok: false; reason: string }
+  >;
   search(
     config: BookSourceConfig,
     query: string,
@@ -42,6 +45,11 @@ export interface SourceItem {
   format?: string;
   sizeBytes?: number;
   detailUrl?: string;
+  description?: string;
+  publisher?: string;
+  published?: string;
+  language?: string;
+  pages?: number;
 }
 
 /** 用户注册并持久化在 settings.bookSources 里的源。 */

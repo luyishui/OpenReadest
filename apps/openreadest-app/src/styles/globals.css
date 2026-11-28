@@ -621,3 +621,116 @@ foliate-fxl {
 .no-transitions * {
   transition: none !important;
 }
+
+/* Source manager: make it obvious that a source is being edited. */
+@keyframes source-edit-header-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes source-edit-action-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.82);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.source-editing-header {
+  animation: source-edit-header-in 200ms ease-out;
+}
+
+.source-edit-action {
+  animation: source-edit-action-pop 180ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .source-editing-header,
+  .source-edit-action {
+    animation: none;
+  }
+}
+
+/* Thin, themed scrollbars for the source manager instead of the native bars. */
+.source-manager-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(128, 128, 128, 0.35) transparent;
+}
+
+.source-manager-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.source-manager-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.source-manager-scroll::-webkit-scrollbar-thumb {
+  background-color: rgba(128, 128, 128, 0.3);
+  border-radius: 9999px;
+}
+
+.source-manager-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(128, 128, 128, 0.5);
+}
+
+/* Same themed scrollbar for floating panels such as reading statistics. */
+.themed-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(128, 128, 128, 0.35) transparent;
+}
+
+.themed-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.themed-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.themed-scrollbar::-webkit-scrollbar-thumb {
+  background-color: rgba(128, 128, 128, 0.3);
+  border-radius: 9999px;
+}
+
+.themed-scrollbar::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(128, 128, 128, 0.5);
+}
+
+/* Mobile uses the page's natural scrolling; do not draw a nested scrollbar. */
+@media (max-width: 640px) {
+  .source-form-header {
+    min-height: calc(64px + env(safe-area-inset-top));
+    padding-top: env(safe-area-inset-top);
+  }
+
+  .source-manager-form .input {
+    min-height: 2.75rem;
+    height: auto;
+    font-size: 0.95rem;
+  }
+
+  .hide-scrollbar-mobile,
+  .source-manager-scroll,
+  .themed-scrollbar {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  .hide-scrollbar-mobile::-webkit-scrollbar,
+  .source-manager-scroll::-webkit-scrollbar,
+  .themed-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+}

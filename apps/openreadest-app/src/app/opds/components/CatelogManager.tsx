@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   IoAdd,
   IoTrash,
+  IoArrowBack,
   IoChevronForward,
   IoChevronDown,
   IoCreateOutline,
@@ -46,6 +47,8 @@ const DEFAULT_ZLIB_VALUES = {
   baseUrl: '',
   email: '',
   password: '',
+  sessionUserId: '',
+  sessionUserKey: '',
 };
 
 type SourceKind = 'opds' | 'zlib' | 'json';
@@ -178,7 +181,7 @@ const SelectMenu = ({ label, value, options, disabled, onChange }: SelectMenuPro
         disabled={disabled}
         onClick={() => setOpen((prev) => !prev)}
         className={clsx(
-          'border-base-300 bg-base-100 flex h-9 w-full items-center justify-between gap-2 rounded-lg border px-3 text-sm font-normal',
+          'border-base-300 bg-base-100 flex h-11 w-full items-center justify-between gap-2 rounded-xl border px-3 text-[15px] font-normal sm:h-9 sm:rounded-lg sm:text-sm',
           disabled && 'btn-disabled',
         )}
       >
@@ -190,7 +193,7 @@ const SelectMenu = ({ label, value, options, disabled, onChange }: SelectMenuPro
       {open && (
         <ul
           role='listbox'
-          className='bg-base-100 border-base-300 absolute z-50 mt-1 max-h-64 w-full overflow-auto rounded-lg border p-1 shadow-lg'
+          className='bg-base-100 border-base-300 absolute z-50 mt-1 max-h-64 w-full overflow-auto rounded-xl border p-1 shadow-lg sm:rounded-lg'
         >
           {options.map((option) => (
             <li key={option.value} role='option' aria-selected={option.value === value}>
@@ -201,7 +204,7 @@ const SelectMenu = ({ label, value, options, disabled, onChange }: SelectMenuPro
                   setOpen(false);
                 }}
                 className={clsx(
-                  'flex h-8 w-full items-center rounded-md px-2.5 text-left text-sm',
+                  'flex h-11 w-full items-center rounded-lg px-2.5 text-left text-[15px] sm:h-8 sm:text-sm',
                   option.value === value
                     ? 'bg-primary/10 text-primary font-medium'
                     : 'hover:bg-base-200',
@@ -277,7 +280,11 @@ function JsonInput({
   );
 }
 
-export function CatalogManager() {
+export function CatalogManager({
+  onFormOpenChange,
+}: {
+  onFormOpenChange?: (open: boolean, title?: string, back?: () => void) => void;
+}) {
   const _ = useTranslation();
   const router = useRouter();
   const { envConfig, appService } = useEnv();
@@ -285,6 +292,7 @@ export function CatalogManager() {
   const [sourceKind, setSourceKind] = useState<SourceKind>('opds');
   const [presetId, setPresetId] = useState(CUSTOM_PRESET_ID);
   const [newCatalog, setNewCatalog] = useState({
+    name: '',
     url: '',
     username: '',
     password: '',
@@ -294,6 +302,7 @@ export function CatalogManager() {
     ...DEFAULT_JSON_SOURCE_VALUES,
   });
   const [jsonError, setJsonError] = useState('');
+  const [zlibName, setZlibName] = useState('');
   const [zlibValues, setZlibValues] = useState({ ...DEFAULT_ZLIB_VALUES });
   const [zlibError, setZlibError] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -302,17 +311,37 @@ export function CatalogManager() {
   const [isValidating, setIsValidating] = useState(false);
   const [isMobileFormOpen, setIsMobileFormOpen] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [removingKey, setRemovingKey] = useState<string | null>(null);
   const [editing, setEditing] = useState<{ kind: SourceKind; id: string } | null>(null);
   const urlInputRef = useRef<HTMLInputElement>(null);
+  const editingRowRef = useRef<HTMLLIElement>(null);
   const validationTokenRef = useRef(0);
+  const removalTimerRef = useRef<number | null>(null);
+  const formBackRef = useRef<() => void>(() => {});
+
+  useEffect(() => {
+    if (!editing) return;
+    editingRowRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+  }, [editing]);
+
 
   useEffect(
     () => () => {
-      // Closing the whole dialog must cancel any in-flight validation.
+      // Closing the whole dialog must cancel any in-flight validation or removal.
       validationTokenRef.current += 1;
+      if (removalTimerRef.current !== null) window.clearTimeout(removalTimerRef.current);
     },
     [],
   );
+
+  // A single tap on the trash arms the icon; tapping elsewhere or waiting
+  // clears it before the second tap can delete anything.
+  useEffect(() => {
+    if (!confirmDeleteId) return;
+    const timer = window.setTimeout(() => setConfirmDeleteId(null), 4000);
+    return () => window.clearTimeout(timer);
+  }, [confirmDeleteId]);
+
   const popularCatalogs = (appService?.isOnlineCatalogsAccessible ? POPULAR_CATALOGS : []).filter(
     (catalog) => !catalog.disabled,
   );
@@ -339,6 +368,17 @@ export function CatalogManager() {
       bookSource: source,
     })),
   ];
+  const editingSource = editing
+    ? allSources.find((source) => source.kind === editing.kind && source.id === editing.id)
+    : undefined;
+  const editingName = editingSource?.name ?? _('Source');
+  const formTitle = editing ? editingName : _('Add Source');
+
+  // Keep the dialog's top bar in place when the form opens; only its title and
+  // back action change, so mobile keeps the same draggable header.
+  useEffect(() => {
+    onFormOpenChange?.(isMobileFormOpen, formTitle, () => formBackRef.current());
+  }, [isMobileFormOpen, formTitle, onFormOpenChange]);
 
   const saveCatalogs = async (updatedCatalogs: OPDSCatalog[]) => {
     await saveSysSettings(envConfig, 'opdsCatalogs', updatedCatalogs);
@@ -362,10 +402,11 @@ export function CatalogManager() {
     setEditing(null);
     setSourceKind('opds');
     setPresetId(CUSTOM_PRESET_ID);
-    setNewCatalog({ url: '', username: '', password: '' });
+    setNewCatalog({ name: '', url: '', username: '', password: '' });
     setJsonName('');
     setJsonValues({ ...DEFAULT_JSON_SOURCE_VALUES });
     setJsonError('');
+    setZlibName('');
     setZlibValues({ ...DEFAULT_ZLIB_VALUES });
     setZlibError('');
     setShowAdvanced(false);
@@ -373,6 +414,7 @@ export function CatalogManager() {
     setUrlError('');
     setIsMobileFormOpen(false);
   };
+  formBackRef.current = resetForm;
 
   const handleShowAddForm = () => {
     resetForm();
@@ -381,21 +423,48 @@ export function CatalogManager() {
   };
 
   const handlePresetChange = (id: string) => {
+    const preset = popularCatalogs.find((catalog) => catalog.id === id);
+    if (!preset) {
+      setPresetId(id);
+      setUrlError('');
+      return;
+    }
+    const previousPreset = popularCatalogs.find((catalog) => catalog.id === presetId);
+    setNewCatalog((prev) => {
+      const previousDerivedName = previousPreset?.name ?? catalogNameFromURL(prev.url);
+      const keepCustomName = prev.name.trim() && prev.name !== previousDerivedName;
+      return {
+        ...prev,
+        url: preset.url,
+        name: keepCustomName ? prev.name : preset.name,
+      };
+    });
     setPresetId(id);
     setUrlError('');
-    const preset = popularCatalogs.find((catalog) => catalog.id === id);
-    if (preset) {
-      setNewCatalog((prev) => ({ ...prev, url: preset.url }));
-    }
   };
 
   const handleURLChange = (url: string) => {
-    setNewCatalog((prev) => ({ ...prev, url }));
+    setNewCatalog((prev) => {
+      const previousPreset = popularCatalogs.find(
+        (catalog) => normalizeCatalogURL(catalog.url) === normalizeCatalogURL(prev.url),
+      );
+      const previousDerivedName = previousPreset?.name ?? catalogNameFromURL(prev.url);
+      const nextPreset = popularCatalogs.find(
+        (catalog) => normalizeCatalogURL(catalog.url) === normalizeCatalogURL(url),
+      );
+      const nextDerivedName = nextPreset?.name ?? catalogNameFromURL(url);
+      const keepCustomName = prev.name.trim() && prev.name !== previousDerivedName;
+      return {
+        ...prev,
+        url,
+        name: keepCustomName ? prev.name : nextDerivedName,
+      };
+    });
     setUrlError('');
-    const preset = popularCatalogs.find((catalog) => catalog.id === presetId);
-    if (preset && normalizeCatalogURL(preset.url) !== normalizeCatalogURL(url)) {
-      setPresetId(CUSTOM_PRESET_ID);
-    }
+    const matched = popularCatalogs.find(
+      (catalog) => normalizeCatalogURL(catalog.url) === normalizeCatalogURL(url),
+    );
+    setPresetId(matched ? matched.id : CUSTOM_PRESET_ID);
   };
 
   const handleEditCatalog = (catalog: OPDSCatalog) => {
@@ -406,6 +475,7 @@ export function CatalogManager() {
     );
     setPresetId(preset ? preset.id : CUSTOM_PRESET_ID);
     setNewCatalog({
+      name: catalog.name,
       url: catalog.url,
       username: catalog.username ?? '',
       password: catalog.password ?? '',
@@ -484,15 +554,16 @@ export function CatalogManager() {
       if (token !== validationTokenRef.current) return;
 
       if (editing?.kind === 'opds') {
+        const displayName =
+          newCatalog.name.trim() || matchedPreset?.name || catalogNameFromURL(url);
         const updated = latest.map((catalog) => {
           if (catalog.id !== editing.id) return catalog;
+          const sameURL = normalizeCatalogURL(catalog.url) === normalizedURL;
           return {
             ...catalog,
             url,
-            // The OPDS form has no separate name field: keep the name/icon in
-            // sync with the new URL/preset instead of retaining stale metadata.
-            name: matchedPreset?.name ?? catalogNameFromURL(url),
-            icon: matchedPreset?.icon,
+            name: displayName,
+            icon: matchedPreset?.icon ?? (sameURL ? catalog.icon : undefined),
             username: newCatalog.username || undefined,
             password: newCatalog.password || undefined,
           };
@@ -509,7 +580,7 @@ export function CatalogManager() {
           matchedPreset && !latest.some((catalog) => catalog.id === matchedPreset.id)
             ? matchedPreset.id
             : makeCustomCatalogId(latest),
-        name: matchedPreset?.name ?? catalogNameFromURL(url),
+        name: newCatalog.name.trim() || matchedPreset?.name || catalogNameFromURL(url),
         url,
         icon: matchedPreset?.icon,
         username: newCatalog.username || undefined,
@@ -609,7 +680,10 @@ export function CatalogManager() {
   const handleEditZlibSource = (source: BookSourceRecord) => {
     if (isValidating) return;
     setSourceKind('zlib');
+    setZlibName(source.displayName);
     setZlibValues({
+      ...DEFAULT_ZLIB_VALUES,
+      ...source.values,
       baseUrl: source.values['baseUrl'] ?? '',
       email: source.values['email'] ?? '',
       password: source.values['password'] ?? '',
@@ -622,11 +696,28 @@ export function CatalogManager() {
 
   const handleAddZlibSource = async () => {
     if (isValidating) return;
-    const values = {
+    const existing = useSettingsStore.getState().settings.bookSources ?? [];
+    const original =
+      editing?.kind === 'zlib' ? existing.find((source) => source.id === editing.id) : undefined;
+    const values: typeof DEFAULT_ZLIB_VALUES = {
+      ...zlibValues,
       baseUrl: zlibValues.baseUrl.trim(),
       email: zlibValues.email.trim(),
       password: zlibValues.password,
     };
+    const credentialsChanged =
+      !!original &&
+      (normalizeCatalogURL(original.values['baseUrl'] ?? '') !==
+        normalizeCatalogURL(values.baseUrl) ||
+        (original.values['email'] ?? '').trim() !== values.email ||
+        (original.values['password'] ?? '') !== values.password);
+    if (credentialsChanged) {
+      // Sessions are scoped to one mirror and account; never replay an old
+      // session against a new URL or a changed password.
+      values.sessionUserId = '';
+      values.sessionUserKey = '';
+    }
+    const displayName = zlibName.trim() || catalogNameFromURL(values.baseUrl);
     if (
       process.env['NODE_ENV'] === 'production' &&
       isWebAppPlatform() &&
@@ -636,7 +727,6 @@ export function CatalogManager() {
       return;
     }
     const normalizedURL = normalizeCatalogURL(values.baseUrl);
-    const existing = useSettingsStore.getState().settings.bookSources ?? [];
     if (
       existing.some(
         (source) =>
@@ -661,6 +751,10 @@ export function CatalogManager() {
         setZlibError(validation.reason);
         return;
       }
+      if (validation.session) {
+        values.sessionUserId = validation.session.userId;
+        values.sessionUserKey = validation.session.userKey;
+      }
 
       const latest = useSettingsStore.getState().settings.bookSources ?? [];
       if (
@@ -680,7 +774,7 @@ export function CatalogManager() {
           source.id === editing.id
             ? {
                 ...source,
-                displayName: catalogNameFromURL(values.baseUrl),
+                displayName,
                 values,
               }
             : source,
@@ -692,7 +786,7 @@ export function CatalogManager() {
 
       const record: BookSourceRecord = {
         id: makeZlibSourceId(latest),
-        displayName: catalogNameFromURL(values.baseUrl),
+        displayName,
         providerId: 'zlib',
         enabled: true,
         values,
@@ -736,6 +830,17 @@ export function CatalogManager() {
     void saveBookSources(latest.filter((source) => source.id !== id));
   };
 
+  const handleRequestRemoveSource = (kind: SourceKind, id: string, key: string) => {
+    if (isValidating || removingKey) return;
+    setConfirmDeleteId(null);
+    setRemovingKey(key);
+    removalTimerRef.current = window.setTimeout(() => {
+      handleRemoveSource(kind, id);
+      setRemovingKey(null);
+      removalTimerRef.current = null;
+    }, 300);
+  };
+
   const enabledCount = allSources.filter((source) => source.enabled).length;
   const authValueKey = jsonValues['auth.valueFrom']?.trim() || 'apiKey';
 
@@ -749,23 +854,35 @@ export function CatalogManager() {
     setZlibError('');
   };
 
+  const handleZlibURLChange = (baseUrl: string) => {
+    const previousDerivedName = catalogNameFromURL(zlibValues.baseUrl);
+    const nextDerivedName = catalogNameFromURL(baseUrl);
+    setZlibName((prev) =>
+      !prev.trim() || prev === previousDerivedName ? nextDerivedName : prev,
+    );
+    updateZlibValue('baseUrl', baseUrl);
+  };
+
   return (
     <div className='flex h-full min-h-0 flex-col sm:flex-row'>
       {/* Source list */}
       <div
         className={clsx(
-          'flex min-h-0 flex-1 flex-col overflow-y-auto px-4 pb-4 pt-2 sm:px-6 sm:pb-5 sm:pt-3',
+          'flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden px-4 pb-4 pt-2 transition-all duration-300 ease-out source-manager-scroll sm:flex-none sm:px-4 sm:pb-5 sm:pt-3',
+          editing ? 'sm:w-1/4' : 'sm:w-3/5',
           isMobileFormOpen && 'hidden sm:flex',
         )}
       >
         <div className='mb-3 flex items-baseline justify-between gap-3'>
-          <h2 className='text-sm font-semibold'>{_('My Sources')}</h2>
-          <span className='text-base-content/50 flex-none text-xs'>
-            {_('{{total}} sources · {{enabled}} enabled', {
-              total: allSources.length,
-              enabled: enabledCount,
-            })}
-          </span>
+          <h2 className='text-base font-semibold sm:text-sm'>{_('My Sources')}</h2>
+          {!editing && (
+            <span className='text-base-content/50 flex-none text-[13px] sm:text-xs'>
+              {_('{{total}} sources · {{enabled}} enabled', {
+                total: allSources.length,
+                enabled: enabledCount,
+              })}
+            </span>
+          )}
         </div>
 
         {allSources.length === 0 ? (
@@ -792,119 +909,163 @@ export function CatalogManager() {
               const enabled = source.enabled;
               const catalog = source.catalog;
               const confirmKey = `${source.kind}:${source.id}`;
+              const isEditing = editing?.kind === source.kind && editing.id === source.id;
+              const isRemoving = removingKey === confirmKey;
+              const actionsDisabled = isValidating || isRemoving;
               return (
                 <li
                   key={confirmKey}
-                  className='border-base-300 flex flex-wrap items-center gap-x-3 gap-y-2 border-b py-3 sm:flex-nowrap sm:py-4'
+                  ref={isEditing ? editingRowRef : undefined}
+                  style={
+                    isRemoving
+                      ? {
+                          maxHeight: 0,
+                          paddingTop: 0,
+                          paddingBottom: 0,
+                          borderBottomWidth: 0,
+                        }
+                      : undefined
+                  }
+                  className={clsx(
+                    'border-base-300 relative flex max-h-[150px] flex-wrap items-center gap-x-3 gap-y-3 overflow-hidden border-b py-3.5 transition-all duration-300 ease-out sm:flex-nowrap sm:gap-y-2 sm:py-4',
+                    isEditing && 'bg-primary/5 sm:rounded-md',
+                    isRemoving && 'pointer-events-none translate-x-[110%] opacity-0',
+                  )}
                 >
-                  <div className='min-w-0 flex-1 basis-full sm:basis-0'>
-                    <div className='truncate text-sm font-medium'>
-                      {source.icon && <span className='mr-1'>{source.icon}</span>}
-                      {catalog ? (
+                  <div className='min-w-0 flex-1 basis-full sm:basis-0 max-sm:pr-16'>
+                    <div className='flex min-w-0 items-center gap-1.5 text-[15px] font-medium sm:text-sm'>
+                      {source.icon && <span className='flex-none'>{source.icon}</span>}
+                      <div className='truncate'>
+                        {catalog && !editing ? (
+                          <button
+                            type='button'
+                            title={_('Browse')}
+                            onClick={() => handleOpenCatalog(catalog)}
+                            className='hover:underline'
+                          >
+                            {source.name}
+                          </button>
+                        ) : (
+                          source.name
+                        )}
+                      </div>
+                    </div>
+                    {!editing && (
+                      <div className='text-base-content/50 mt-1 truncate text-[13px] sm:mt-0.5 sm:text-xs'>
+                        {source.url}
+                      </div>
+                    )}
+                  </div>
+                  {editing ? (
+                    isEditing && (
+                      <button
+                        type='button'
+                        onClick={resetForm}
+                        disabled={isValidating}
+                        aria-label={_('Exit edit mode')}
+                        title={_('Exit edit mode')}
+                        className='btn btn-ghost btn-xs btn-square text-base-content/60 hover:text-base-content min-h-11 w-11 flex-none disabled:opacity-40 sm:min-h-6 sm:w-6'
+                      >
+                        <IoArrowBack className='h-5 w-5 sm:h-4 sm:w-4' />
+                      </button>
+                    )
+                  ) : (
+                    <div className='flex w-full items-center justify-between gap-2 sm:contents'>
+                      <div className='flex min-w-0 items-center gap-2 sm:contents'>
+                        <span className='bg-base-300/70 text-base-content/70 flex-none rounded px-2 py-1 text-xs sm:px-1.5 sm:py-0.5 sm:text-[11px]'>
+                          {source.providerId === 'zlib'
+                            ? _('Z-Library')
+                            : source.kind === 'json'
+                              ? _('JSON')
+                              : catalog && isPresetCatalog(catalog)
+                                ? _('OPDS')
+                                : _('Custom')}
+                        </span>
+                        <span
+                          className={clsx(
+                            'flex flex-none items-center gap-1 text-xs sm:w-[58px] sm:text-[11px]',
+                            enabled ? 'text-success' : 'text-base-content/40',
+                          )}
+                        >
+                          <span
+                            className={clsx(
+                              'h-1.5 w-1.5 flex-none rounded-full',
+                              enabled ? 'bg-success' : 'bg-base-content/30',
+                            )}
+                          />
+                          {enabled ? _('Enabled') : _('Disabled')}
+                        </span>
+                      </div>
+                      <div className='flex flex-none items-center gap-1 sm:contents'>
                         <button
                           type='button'
-                          title={_('Browse')}
-                          onClick={() => handleOpenCatalog(catalog)}
-                          className='hover:underline'
+                          role='switch'
+                          aria-checked={enabled}
+                          aria-label={_('Toggle {{name}}', { name: source.name })}
+                          disabled={actionsDisabled}
+                          onClick={() => handleToggleSource(source.kind, source.id)}
+                          className={clsx(
+                            'focus-visible:ring-primary/40 relative inline-flex h-7 w-11 flex-none items-center rounded-full px-0.5 transition-colors before:absolute before:-inset-y-2 before:inset-x-0 before:content-[""] focus:outline-none focus-visible:ring-2 disabled:opacity-50 max-sm:absolute max-sm:right-0 max-sm:top-3 max-sm:z-10 sm:h-5 sm:w-9 sm:before:hidden',
+                            enabled ? 'bg-primary' : 'bg-base-300',
+                          )}
                         >
-                          {source.name}
+                          <span
+                            className={clsx(
+                              'bg-base-100 inline-block h-[22px] w-[22px] rounded-full shadow transition-transform sm:h-4 sm:w-4',
+                              enabled ? 'translate-x-[18px] sm:translate-x-4' : 'translate-x-0',
+                            )}
+                          />
                         </button>
-                      ) : (
-                        source.name
-                      )}
+                        <button
+                          type='button'
+                          aria-label={_('Edit {{name}}', { name: source.name })}
+                          title={_('Edit')}
+                          disabled={actionsDisabled}
+                          onClick={() => {
+                            if (catalog) {
+                              handleEditCatalog(catalog);
+                            } else if (source.bookSource?.providerId === 'zlib') {
+                              handleEditZlibSource(source.bookSource);
+                            } else if (source.bookSource) {
+                              handleEditJsonSource(source.bookSource);
+                            }
+                          }}
+                          className='btn btn-ghost btn-xs btn-square text-base-content/50 min-h-11 w-11 flex-none bg-base-200/60 active:bg-base-300/70 disabled:opacity-40 sm:min-h-6 sm:w-6 sm:bg-transparent'
+                        >
+                          <IoCreateOutline className='h-5 w-5 sm:h-4 sm:w-4' />
+                        </button>
+                        {(() => {
+                          const isConfirming = confirmDeleteId === confirmKey;
+                          return (
+                            <button
+                              type='button'
+                              aria-label={_('Delete {{name}}', { name: source.name })}
+                              aria-pressed={isConfirming}
+                              title={_('Delete')}
+                              disabled={actionsDisabled}
+                              onBlur={() => {
+                                if (isConfirming) setConfirmDeleteId(null);
+                              }}
+                              onClick={() => {
+                                if (isConfirming) {
+                                  handleRequestRemoveSource(source.kind, source.id, confirmKey);
+                                } else {
+                                  setConfirmDeleteId(confirmKey);
+                                }
+                              }}
+                              className={clsx(
+                                'btn btn-ghost btn-xs btn-square min-h-11 w-11 flex-none disabled:opacity-40 sm:min-h-6 sm:w-6',
+                                isConfirming
+                                  ? 'text-error bg-error/15 hover:bg-error/20 sm:bg-error/10'
+                                  : 'text-base-content/50 hover:text-error bg-base-200/60 active:bg-base-300/70 sm:bg-transparent',
+                              )}
+                            >
+                              <IoTrash className='h-5 w-5 sm:h-4 sm:w-4' />
+                            </button>
+                          );
+                        })()}
+                      </div>
                     </div>
-                    <div className='text-base-content/50 mt-0.5 truncate text-xs'>{source.url}</div>
-                  </div>
-                  <span className='bg-base-300/70 text-base-content/70 flex-none rounded px-1.5 py-0.5 text-[11px]'>
-                    {source.providerId === 'zlib'
-                      ? _('Z-Library')
-                      : source.kind === 'json'
-                        ? _('JSON')
-                        : catalog && isPresetCatalog(catalog)
-                          ? _('OPDS')
-                          : _('Custom')}
-                  </span>
-                  {
-                    <button
-                      type='button'
-                      aria-label={_('Edit {{name}}', { name: source.name })}
-                      title={_('Edit')}
-                      disabled={isValidating}
-                      onClick={() => {
-                        if (catalog) {
-                          handleEditCatalog(catalog);
-                        } else if (source.bookSource?.providerId === 'zlib') {
-                          handleEditZlibSource(source.bookSource);
-                        } else if (source.bookSource) {
-                          handleEditJsonSource(source.bookSource);
-                        }
-                      }}
-                      className='btn btn-ghost btn-xs btn-square text-base-content/50 min-h-6 w-6 flex-none disabled:opacity-40'
-                    >
-                      <IoCreateOutline className='h-4 w-4' />
-                    </button>
-                  }
-                  <span
-                    className={clsx(
-                      'flex w-[58px] flex-none items-center gap-1 text-[11px]',
-                      enabled ? 'text-success' : 'text-base-content/40',
-                    )}
-                  >
-                    <span
-                      className={clsx(
-                        'h-1.5 w-1.5 flex-none rounded-full',
-                        enabled ? 'bg-success' : 'bg-base-content/30',
-                      )}
-                    />
-                    {enabled ? _('Enabled') : _('Disabled')}
-                  </span>
-                  <button
-                    type='button'
-                    role='switch'
-                    aria-checked={enabled}
-                    aria-label={_('Toggle {{name}}', { name: source.name })}
-                    disabled={isValidating}
-                    onClick={() => handleToggleSource(source.kind, source.id)}
-                    className={clsx(
-                      'focus-visible:ring-primary/40 relative inline-flex h-5 w-9 flex-none items-center rounded-full px-0.5 transition-colors focus:outline-none focus-visible:ring-2 disabled:opacity-50',
-                      enabled ? 'bg-primary' : 'bg-base-300',
-                    )}
-                  >
-                    <span
-                      className={clsx(
-                        'bg-base-100 inline-block h-4 w-4 rounded-full shadow transition-transform',
-                        enabled ? 'translate-x-4' : 'translate-x-0',
-                      )}
-                    />
-                  </button>
-                  {confirmDeleteId === confirmKey ? (
-                    <span className='flex flex-none items-center gap-1'>
-                      <button
-                        type='button'
-                        onClick={() => handleRemoveSource(source.kind, source.id)}
-                        disabled={isValidating}
-                        className='btn btn-ghost btn-xs text-error min-h-6 px-1 disabled:opacity-40'
-                      >
-                        {_('Delete?')}
-                      </button>
-                      <button
-                        type='button'
-                        onClick={() => setConfirmDeleteId(null)}
-                        className='btn btn-ghost btn-xs min-h-6 px-1'
-                      >
-                        {_('Cancel')}
-                      </button>
-                    </span>
-                  ) : (
-                    <button
-                      type='button'
-                      aria-label={_('Delete {{name}}', { name: source.name })}
-                      disabled={isValidating}
-                      onClick={() => setConfirmDeleteId(confirmKey)}
-                      className='btn btn-ghost btn-xs btn-square text-base-content/50 hover:text-error min-h-6 w-6 disabled:opacity-40'
-                    >
-                      <IoTrash className='h-4 w-4' />
-                    </button>
                   )}
                 </li>
               );
@@ -912,40 +1073,65 @@ export function CatalogManager() {
           </ul>
         )}
 
-        <p className='text-base-content/40 mt-3 text-xs leading-relaxed'>
-          {_('Only enabled sources are searched in Online Sources mode.')}
-        </p>
+        {!editing && (
+          <p className='text-base-content/40 mt-3 text-xs leading-relaxed'>
+            {_('Only enabled sources are searched in Online Sources mode.')}
+          </p>
+        )}
       </div>
 
       {/* Add source panel */}
       <aside
         className={clsx(
-          'sm:border-base-300 min-h-0 flex-1 overflow-y-auto px-4 pb-4 pt-2 sm:w-[300px] sm:flex-none sm:overflow-y-auto sm:border-l sm:px-6 sm:py-3',
+          'sm:border-base-300 min-h-0 flex-1 overflow-y-auto px-4 pb-4 pt-2 transition-all duration-300 ease-out source-manager-scroll sm:flex-none sm:overflow-y-auto sm:border-l sm:px-4 sm:py-3',
           'sm:flex sm:flex-col',
+          editing ? 'sm:w-3/4' : 'sm:w-2/5',
           isMobileFormOpen ? 'flex flex-col' : 'hidden',
         )}
       >
-        <div className='mb-3 flex items-start justify-between gap-3'>
-          <div>
-            <h2 className='text-sm font-semibold'>
-              {editing ? _('Edit Source') : _('Add Source')}
+        <div
+          className={clsx(
+            'source-form-header source-editing-header -mx-4 -mt-2 mb-3 flex min-h-[64px] items-center gap-3 border-b border-base-content/10 px-4 pb-2 max-sm:hidden sm:mx-0 sm:mt-0 sm:min-h-0 sm:border-0 sm:px-0 sm:pb-0',
+            editing ? 'items-center' : 'items-start',
+          )}
+        >
+          {editing ? (
+            <button
+              type='button'
+              onClick={resetForm}
+              disabled={isValidating}
+              aria-label={_('Exit edit mode')}
+              title={_('Exit edit mode')}
+              className='btn btn-ghost btn-square min-h-11 w-11 flex-none text-base-content/70 sm:hidden'
+            >
+              <IoArrowBack className='h-5 w-5' />
+            </button>
+          ) : (
+            <button
+              type='button'
+              onClick={resetForm}
+              disabled={isValidating}
+              aria-label={_('Back to sources')}
+              title={_('Back to sources')}
+              className='btn btn-ghost btn-sm btn-square min-h-11 w-11 flex-none sm:hidden'
+            >
+              <IoArrowBack className='h-5 w-5' />
+            </button>
+          )}
+          <div className='min-w-0 flex-1'>
+            <h2 className='truncate text-lg font-semibold sm:text-sm'>
+              {editing ? editingName : _('Add Source')}
             </h2>
-            <p className='text-base-content/60 mt-1 text-xs leading-relaxed'>
-              {sourceKind === 'opds'
-                ? _('Pick a preset, or enter an OPDS URL.')
-                : sourceKind === 'zlib'
-                  ? _('Point at a Z-Library mirror and sign in with your account.')
-                  : _('Point at a JSON search endpoint and map its fields.')}
-            </p>
+            {!editing && (
+              <p className='text-base-content/60 mt-1 text-[13px] leading-relaxed sm:text-xs'>
+                {sourceKind === 'opds'
+                  ? _('Pick a preset, or enter an OPDS URL.')
+                  : sourceKind === 'zlib'
+                    ? _('Point at a Z-Library mirror and sign in with your account.')
+                    : _('Point at a JSON search endpoint and map its fields.')}
+              </p>
+            )}
           </div>
-          <button
-            type='button'
-            onClick={resetForm}
-            disabled={isValidating}
-            className='btn btn-ghost btn-xs flex-none sm:hidden'
-          >
-            {_('Cancel')}
-          </button>
         </div>
 
         <form
@@ -960,7 +1146,7 @@ export function CatalogManager() {
               void handleAddCatalog();
             }
           }}
-          className='flex min-h-0 flex-1 flex-col gap-3'
+          className='source-manager-form flex min-h-0 flex-1 flex-col gap-3'
         >
           <div className='flex flex-col gap-1'>
             <label className='text-base-content/70 text-xs'>{_('Source type')}</label>
@@ -1020,6 +1206,21 @@ export function CatalogManager() {
                 {_('An OPDS address starting with http:// or https://')}
               </p>
               {urlError && <p className='text-error text-xs'>{urlError}</p>}
+              <label htmlFor='opds-source-name' className='text-base-content/70 mt-1 text-xs'>
+                {_('Display name (optional)')}
+              </label>
+              <input
+                id='opds-source-name'
+                type='text'
+                value={newCatalog.name}
+                onChange={(e) => setNewCatalog((prev) => ({ ...prev, name: e.target.value }))}
+                placeholder={
+                  popularCatalogs.find((catalog) => catalog.id === presetId)?.name ??
+                  catalogNameFromURL(newCatalog.url)
+                }
+                className='input input-bordered input-sm w-full placeholder:text-sm'
+                disabled={isValidating}
+              />
             </div>
           )}
 
@@ -1055,13 +1256,21 @@ export function CatalogManager() {
           {sourceKind === 'zlib' && (
             <div className='flex flex-col gap-1'>
               <JsonInput
+                id='zlib-name'
+                label={_('Display name (optional)')}
+                value={zlibName}
+                placeholder={catalogNameFromURL(zlibValues.baseUrl)}
+                disabled={isValidating}
+                onChange={setZlibName}
+              />
+              <JsonInput
                 id='zlib-base-url'
                 label={_('URL')}
                 type='url'
                 value={zlibValues.baseUrl}
                 placeholder='https://your-mirror.example'
                 disabled={isValidating}
-                onChange={(value) => updateZlibValue('baseUrl', value)}
+                onChange={handleZlibURLChange}
               />
               <JsonInput
                 id='zlib-email'
@@ -1093,13 +1302,16 @@ export function CatalogManager() {
                 type='button'
                 onClick={() => setShowAdvanced((show) => !show)}
                 aria-expanded={showAdvanced}
-                className='text-base-content/60 hover:text-base-content flex items-center gap-1.5 text-xs'
+                className='text-base-content/60 hover:text-base-content flex min-h-11 w-full items-center gap-2 rounded-xl bg-base-200/40 px-3 text-sm sm:min-h-0 sm:w-auto sm:gap-1.5 sm:rounded-none sm:bg-transparent sm:px-0 sm:text-xs'
               >
                 <IoChevronForward
-                  className={clsx('h-3.5 w-3.5 transition-transform', showAdvanced && 'rotate-90')}
+                  className={clsx(
+                    'h-4 w-4 shrink-0 transition-transform sm:h-3.5 sm:w-3.5',
+                    showAdvanced && 'rotate-90',
+                  )}
                 />
                 <span>{_('Advanced')}</span>
-                <span className='text-base-content/40'>
+                <span className='text-base-content/50 sm:text-base-content/40'>
                   {sourceKind === 'opds' ? _('Username & Password') : _('Search & Field Mapping')}
                 </span>
               </button>
@@ -1300,18 +1512,21 @@ export function CatalogManager() {
             </div>
           )}
 
-          <div className='mt-auto flex justify-end gap-2 pt-2'>
+          <div
+            className='mt-auto flex justify-end gap-2 pt-2 pb-4'
+            style={{ paddingBottom: 'max(1rem, env(safe-area-inset-bottom))' }}
+          >
             <button
               type='button'
               onClick={resetForm}
-              className='btn btn-sm min-w-[96px] flex-1 sm:flex-none'
+              className='btn btn-sm min-h-11 min-w-0 flex-1 rounded-full sm:min-h-8 sm:min-w-[88px] sm:flex-none sm:rounded-lg'
               disabled={isValidating}
             >
               {_('Cancel')}
             </button>
             <button
               type='submit'
-              className='btn btn-primary btn-sm min-w-[96px] flex-1 sm:flex-none'
+              className='btn btn-primary btn-sm min-h-11 min-w-0 flex-1 rounded-full sm:min-h-8 sm:min-w-[88px] sm:flex-none sm:rounded-lg'
               disabled={isValidating}
             >
               {isValidating ? (
@@ -1333,7 +1548,7 @@ export function CatalogManager() {
           <button
             type='button'
             onClick={handleShowAddForm}
-            className='btn btn-primary btn-sm w-full'
+            className='btn btn-primary btn-sm min-h-11 w-full rounded-full'
           >
             <IoAdd className='h-4 w-4' />
             {_('Add Source')}

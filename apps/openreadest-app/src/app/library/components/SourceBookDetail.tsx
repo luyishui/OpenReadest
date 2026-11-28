@@ -7,6 +7,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ReactDOM from 'react-dom';
 import {
   PiArrowLeft,
+  PiCaretDown,
   PiCaretRight,
   PiCheck,
   PiDownloadSimple,
@@ -26,7 +27,7 @@ import { OPDSCatalog, OPDSFeed, OPDSLink, OPDSPublication, REL, SYMBOL } from '@
 import { formatBytes, formatLanguage } from '@/utils/book';
 import { eventDispatcher } from '@/utils/event';
 import { navigateToReader } from '@/utils/nav';
-import { fetchWithAuth } from '@/app/opds/utils/opdsReq';
+import { fetchWithAuth, getProxiedURL } from '@/app/opds/utils/opdsReq';
 import { isDownloadableLink } from '@/services/opds/sourceDownload';
 import { buildTransferKey } from '@/services/opds/sourceItemKey';
 import { parseMediaType, resolveURL } from '@/app/opds/utils/opdsUtils';
@@ -215,6 +216,10 @@ const TocSheet: React.FC<TocSheetProps> = ({
   const _ = useTranslation();
   const { appService } = useEnv();
   const { safeAreaInsets } = useThemeStore();
+  const safeAreaTop =
+    isMobile && appService?.hasSafeAreaInset && safeAreaInsets?.top ? safeAreaInsets.top : 0;
+  const safeAreaBottom =
+    isMobile && appService?.hasSafeAreaInset && safeAreaInsets?.bottom ? safeAreaInsets.bottom : 0;
 
   return (
     <div className='fixed inset-0 z-[110] flex items-center justify-center'>
@@ -234,18 +239,18 @@ const TocSheet: React.FC<TocSheetProps> = ({
             ? 'h-full w-full'
             : 'border-base-content/10 h-[560px] max-h-[85vh] w-[480px] max-w-[calc(100vw-3rem)] rounded-2xl border shadow-2xl',
         )}
-        style={{
-          paddingTop:
-            isMobile && appService?.hasSafeAreaInset && safeAreaInsets?.top
-              ? `${safeAreaInsets.top}px`
-              : undefined,
-          paddingBottom:
-            isMobile && appService?.hasSafeAreaInset && safeAreaInsets?.bottom
-              ? `${safeAreaInsets.bottom}px`
-              : undefined,
-        }}
       >
-        <header className='border-base-content/10 flex h-[52px] flex-none items-center gap-2 border-b px-4 sm:h-14 sm:px-6'>
+        <header
+          className='border-base-content/10 flex h-[64px] flex-none items-center gap-2 border-b px-4 sm:h-14 sm:px-6'
+          style={
+            isMobile
+              ? {
+                  height: `calc(64px + ${safeAreaTop}px + env(safe-area-inset-top))`,
+                  paddingTop: `calc(${safeAreaTop}px + env(safe-area-inset-top))`,
+                }
+              : undefined
+          }
+        >
           {isMobile && (
             <button
               type='button'
@@ -280,7 +285,14 @@ const TocSheet: React.FC<TocSheetProps> = ({
           )}
         </header>
 
-        <div className='min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4 sm:px-6'>
+        <div
+          className='hide-scrollbar-mobile min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4 sm:px-6'
+          style={
+            isMobile
+              ? { paddingBottom: `max(1rem, ${safeAreaBottom}px, env(safe-area-inset-bottom))` }
+              : undefined
+          }
+        >
           {status === 'loading' || status === 'idle' ? (
             <div className='text-base-content/60 flex h-32 items-center justify-center gap-2 text-sm'>
               <span className='loading loading-spinner loading-xs' />
@@ -348,6 +360,10 @@ export const SourceBookDetail: React.FC<SourceBookDetailProps> = ({
   const tocRequestRef = useRef(0);
 
   const isMobile = !!appService?.isMobile || windowIsMobile;
+  const safeAreaTop =
+    isMobile && appService?.hasSafeAreaInset && safeAreaInsets?.top ? safeAreaInsets.top : 0;
+  const safeAreaBottom =
+    isMobile && appService?.hasSafeAreaInset && safeAreaInsets?.bottom ? safeAreaInsets.bottom : 0;
 
   useEffect(() => {
     const onResize = () => setWindowIsMobile(window.innerWidth <= 640);
@@ -362,6 +378,8 @@ export const SourceBookDetail: React.FC<SourceBookDetailProps> = ({
 
   const cover = coverLink(publication);
   const coverURL = cover ? resolveURL(cover.href, baseURL) : null;
+  const displayCoverURL =
+    coverURL && isWebAppPlatform() ? getProxiedURL(coverURL) : coverURL;
   const title = publication.metadata?.title ?? '';
   const authors = authorsLabel(publication);
   const publisher = publisherLabel(publication);
@@ -392,6 +410,12 @@ export const SourceBookDetail: React.FC<SourceBookDetailProps> = ({
     { label: _('Publisher'), value: publisher },
     { label: _('Published'), value: published },
     { label: _('Language'), value: language },
+    {
+      label: _('Pages'),
+      value: publication.metadata?.numberOfPages
+        ? String(publication.metadata.numberOfPages)
+        : '',
+    },
   ].filter((field) => field.value);
 
   const tocLink = useMemo(
@@ -498,7 +522,34 @@ export const SourceBookDetail: React.FC<SourceBookDetailProps> = ({
   const generateCachedImageUrl = useCallback(async (url: string) => url, []);
 
   const renderToc = () => {
-    if (!tocLink) return null;
+    if (!tocLink) {
+      // Z-Library exposes EPUB chapters only after download; other sources may
+      // also omit a navigation link. Keep the designed TOC slot with an
+      // explicit hint instead of silently dropping the section.
+      if (isMobile) {
+        return (
+          <div className='bg-base-200/70 flex w-full items-center gap-2 rounded-lg px-3 py-2.5 text-left'>
+            <PiListBullets className='text-base-content/60 h-4 w-4 flex-none' />
+            <span className='text-sm'>{_('TOC')}</span>
+            <span className='text-base-content/50 truncate text-xs'>
+              {_('Available after download')}
+            </span>
+            <span className='flex-1' />
+            <PiCaretRight className='text-base-content/20 h-4 w-4 flex-none' />
+          </div>
+        );
+      }
+      return (
+        <div className='border-base-content/10 border-t pt-3'>
+          <div className='flex items-center gap-2'>
+            <span className='text-base-content/60 text-xs'>{_('TOC')}</span>
+            <span className='text-base-content/40 text-[11px]'>
+              {_('Available after download')}
+            </span>
+          </div>
+        </div>
+      );
+    }
 
     if (isMobile) {
       return (
@@ -586,18 +637,18 @@ export const SourceBookDetail: React.FC<SourceBookDetailProps> = ({
             ? 'h-full w-full'
             : 'border-base-content/10 h-[600px] max-h-[calc(100vh-3rem)] w-[820px] max-w-[calc(100vw-3rem)] rounded-2xl border shadow-2xl',
         )}
-        style={{
-          paddingTop:
-            isMobile && appService?.hasSafeAreaInset && safeAreaInsets?.top
-              ? `${safeAreaInsets.top}px`
-              : undefined,
-          paddingBottom:
-            isMobile && appService?.hasSafeAreaInset && safeAreaInsets?.bottom
-              ? `${safeAreaInsets.bottom}px`
-              : undefined,
-        }}
       >
-        <header className='border-base-content/10 flex h-[52px] flex-none items-center gap-2 border-b px-4 sm:h-14 sm:px-6'>
+        <header
+          className='border-base-content/10 flex h-[64px] flex-none items-center gap-2 border-b px-4 sm:h-14 sm:px-6'
+          style={
+            isMobile
+              ? {
+                  height: `calc(64px + ${safeAreaTop}px + env(safe-area-inset-top))`,
+                  paddingTop: `calc(${safeAreaTop}px + env(safe-area-inset-top))`,
+                }
+              : undefined
+          }
+        >
           {isMobile ? (
             <button
               type='button'
@@ -622,7 +673,7 @@ export const SourceBookDetail: React.FC<SourceBookDetailProps> = ({
           )}
         </header>
 
-        <div className='min-h-0 flex-1 overflow-y-auto overscroll-contain'>
+        <div className='hide-scrollbar-mobile min-h-0 flex-1 overflow-y-auto overscroll-contain'>
           <div
             className={clsx(isMobile ? 'block px-4 pb-4 pt-4' : 'flex items-start gap-6 px-6 py-6')}
           >
@@ -633,9 +684,9 @@ export const SourceBookDetail: React.FC<SourceBookDetailProps> = ({
                   isMobile ? 'h-[175px] w-[120px]' : 'h-[263px] w-[180px] shadow-lg',
                 )}
               >
-                {coverURL ? (
+                {displayCoverURL ? (
                   <CachedImage
-                    src={coverURL}
+                    src={displayCoverURL}
                     alt={title}
                     fill
                     sizes={isMobile ? '120px' : '180px'}
@@ -724,23 +775,40 @@ export const SourceBookDetail: React.FC<SourceBookDetailProps> = ({
               {description && (
                 <section>
                   <p className='text-base-content/60 mb-1.5 text-xs'>{_('Description')}</p>
-                  <p
-                    className={clsx(
-                      'text-base-content/80 whitespace-pre-line text-sm leading-relaxed',
-                      !expanded && canExpand && 'line-clamp-4',
-                    )}
-                  >
-                    {description}
-                  </p>
-                  {canExpand && (
-                    <button
-                      type='button'
-                      className='text-primary mt-1 text-xs hover:underline'
-                      onClick={() => setExpanded((value) => !value)}
+                  <div className='relative'>
+                    <p
+                      className={clsx(
+                        'text-base-content/80 whitespace-pre-line text-sm leading-relaxed',
+                        !expanded && canExpand && 'line-clamp-4',
+                      )}
                     >
-                      {expanded ? _('Show Less') : _('Show More')} ›
-                    </button>
-                  )}
+                      {description}
+                    </p>
+                    {canExpand && (
+                      <button
+                        type='button'
+                        aria-label={expanded ? _('Show Less') : _('Show More')}
+                        title={expanded ? _('Show Less') : _('Show More')}
+                        className={clsx(
+                          'text-primary',
+                          isMobile
+                            ? expanded
+                              ? 'relative mt-1 ml-auto flex h-8 w-8 items-center justify-center rounded-full bg-base-100'
+                              : 'absolute bottom-0 right-0 flex h-8 w-8 items-center justify-center rounded-full bg-base-100'
+                            : 'mt-1 flex items-center gap-1 text-xs hover:underline',
+                        )}
+                        onClick={() => setExpanded((value) => !value)}
+                      >
+                        {!isMobile && (expanded ? _('Show Less') : _('Show More'))}
+                        <PiCaretDown
+                          className={clsx(
+                            'h-4 w-4 transition-transform',
+                            expanded && 'rotate-180',
+                          )}
+                        />
+                      </button>
+                    )}
+                  </div>
                 </section>
               )}
 
@@ -762,7 +830,14 @@ export const SourceBookDetail: React.FC<SourceBookDetailProps> = ({
           </div>
         </div>
 
-        <div className='border-base-content/10 flex-none border-t px-4 py-3 sm:px-6 sm:py-4'>
+        <div
+          className='border-base-content/10 flex-none border-t px-4 py-3 sm:px-6 sm:py-4'
+          style={
+            isMobile
+              ? { paddingBottom: `max(1.5rem, ${safeAreaBottom}px, env(safe-area-inset-bottom))` }
+              : undefined
+          }
+        >
           {downloading ? (
             <div className='flex w-full flex-col gap-1.5'>
               <div className='flex items-center justify-between text-xs'>
@@ -780,7 +855,7 @@ export const SourceBookDetail: React.FC<SourceBookDetailProps> = ({
             <div
               className={clsx(
                 'flex gap-2',
-                isMobile ? 'w-full flex-col' : 'items-center',
+                isMobile ? 'w-full flex-col' : 'items-center justify-end',
               )}
             >
               <div className={clsx('flex items-center gap-2', isMobile && 'w-full')}>
@@ -792,7 +867,7 @@ export const SourceBookDetail: React.FC<SourceBookDetailProps> = ({
                   <button
                     type='button'
                     className={clsx(
-                      'btn btn-primary h-9 min-h-9 rounded-lg',
+                      'btn btn-primary h-9 min-h-9 rounded-full sm:rounded-lg',
                       isMobile && 'h-11 min-h-11 flex-1',
                     )}
                     onClick={handleRead}
@@ -805,7 +880,7 @@ export const SourceBookDetail: React.FC<SourceBookDetailProps> = ({
                 <button
                   type='button'
                   className={clsx(
-                    'btn btn-outline h-9 min-h-9 rounded-lg',
+                    'btn btn-outline h-9 min-h-9 rounded-full sm:rounded-lg',
                     isMobile && 'h-11 min-h-11 w-full',
                   )}
                   onClick={handleDownload}
@@ -816,11 +891,21 @@ export const SourceBookDetail: React.FC<SourceBookDetailProps> = ({
               )}
             </div>
           ) : (
-            <div className={clsx('flex items-center gap-3', isMobile && 'w-full')}>
+            <div
+              className={clsx(
+                'flex items-center gap-3',
+                isMobile ? 'w-full' : 'justify-end',
+              )}
+            >
+              {!isMobile && activeFormat && (
+                <span className='text-base-content/50 text-xs'>
+                  {_('Added to your library after download')}
+                </span>
+              )}
               <button
                 type='button'
                 className={clsx(
-                  'btn btn-primary rounded-lg',
+                  'btn btn-primary rounded-full sm:rounded-lg',
                   isMobile ? 'h-11 min-h-11 flex-1' : 'h-9 min-h-9',
                 )}
                 onClick={handleDownload}
@@ -831,11 +916,6 @@ export const SourceBookDetail: React.FC<SourceBookDetailProps> = ({
                   ? _('No downloadable format')
                   : `${downloadError ? _('Retry') : _('Download')} ${formatLabel}`}
               </button>
-              {!isMobile && activeFormat && (
-                <span className='text-base-content/50 text-xs'>
-                  {_('Added to your library after download')}
-                </span>
-              )}
             </div>
           )}
         </div>

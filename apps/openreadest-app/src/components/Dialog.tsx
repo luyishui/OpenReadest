@@ -35,6 +35,8 @@ interface DialogProps {
   bgClassName?: string;
   boxClassName?: string;
   contentClassName?: string;
+  showBackButton?: boolean;
+  hideHeaderOnMobile?: boolean;
   onClose: () => void;
 }
 
@@ -49,6 +51,8 @@ const Dialog: React.FC<DialogProps> = ({
   bgClassName,
   boxClassName,
   contentClassName,
+  showBackButton = true,
+  hideHeaderOnMobile = false,
   onClose,
 }) => {
   const _ = useTranslation();
@@ -314,30 +318,38 @@ const Dialog: React.FC<DialogProps> = ({
           className={clsx(
             'drag-handle h-10 max-h-10 min-h-10 w-full cursor-row-resize items-center justify-center',
             'transition-padding-top flex duration-300 ease-out sm:hidden',
+            hideHeaderOnMobile && 'max-sm:hidden',
           )}
           onMouseDown={handleDragStart}
           onTouchStart={handleDragStart}
         >
           <div className='bg-base-content/50 h-1 w-10 rounded-full'></div>
         </div>
-        <div className='dialog-header sticky top-1 z-10 flex items-center justify-between px-2 sm:px-4'>
+        <div
+          className={clsx(
+            'dialog-header sticky top-1 z-10 flex items-center justify-between px-2 sm:px-4',
+            hideHeaderOnMobile && 'max-sm:hidden',
+          )}
+        >
           {header ? (
             header
           ) : (
             <div className='flex h-11 w-full items-center justify-between'>
-              <button
-                aria-label={_('Close')}
-                onClick={requestClose}
-                className={
-                  'btn btn-ghost btn-circle flex h-8 min-h-8 w-8 hover:bg-transparent focus:outline-none sm:hidden'
-                }
-              >
-                {isRtl ? (
-                  <MdArrowForwardIos size={iconSize22} />
-                ) : (
-                  <MdArrowBackIosNew size={iconSize22} />
-                )}
-              </button>
+              {showBackButton && (
+                <button
+                  aria-label={_('Close')}
+                  onClick={requestClose}
+                  className={
+                    'btn btn-ghost btn-circle flex h-8 min-h-8 w-8 hover:bg-transparent focus:outline-none sm:hidden'
+                  }
+                >
+                  {isRtl ? (
+                    <MdArrowForwardIos size={iconSize22} />
+                  ) : (
+                    <MdArrowBackIosNew size={iconSize22} />
+                  )}
+                </button>
+              )}
               <div className='z-15 pointer-events-none absolute inset-0 flex h-11 items-center justify-center'>
                 <span className='line-clamp-1 text-center font-bold'>{title ?? ''}</span>
               </div>

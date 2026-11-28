@@ -55,6 +55,7 @@ export interface OPDSPublication {
     publisher?: string | OPDSPerson;
     published?: string;
     language?: string;
+    numberOfPages?: number;
     identifier?: string;
     subject?: OPDSSubject[];
     rights?: string;
