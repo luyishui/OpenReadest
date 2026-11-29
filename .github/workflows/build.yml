@@ -24,10 +24,39 @@ jobs:
       - id: version
         run: echo "version=$(node -p "require('./apps/openreadest-app/package.json').version")" >> "$GITHUB_OUTPUT"
 
+      - id: notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          NOTES_FILE: ${{ runner.temp }}/release-notes.md
+        run: |
+          node - <<'NODE'
+          const fs = require('fs');
+          const version = process.env.VERSION;
+          const notesFile = process.env.NOTES_FILE;
+          const data = JSON.parse(
+            fs.readFileSync('apps/openreadest-app/release-notes.json', 'utf8'),
+          );
+          const entry = data.releases?.[version];
+          if (entry?.notes?.length) {
+            const lines = [
+              `## OpenReadest ${version}`,
+              '',
+              ...entry.notes.map((note) => `- ${note}`),
+              '',
+            ];
+            fs.writeFileSync(notesFile, lines.join('\n'));
+            console.log('CUSTOM_NOTES=true');
+          } else {
+            console.log('CUSTOM_NOTES=false');
+          }
+          NODE
+          if [ -s "$NOTES_FILE" ]; then echo "notes_file=$NOTES_FILE" >> "$GITHUB_OUTPUT"; fi
+
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
+          NOTES_FILE: ${{ steps.notes.outputs.notes_file }}
         run: |
           VERSION="v${{ steps.version.outputs.version }}"
           if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 && [ "$EVENT" = "push" ]; then
@@ -35,9 +64,15 @@ jobs:
             echo "should_build=false" >> "$GITHUB_OUTPUT"
           else
             echo "should_build=true" >> "$GITHUB_OUTPUT"
-            gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 || \
-              gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" \
-                --target "$GITHUB_SHA" --title "OpenReadest $VERSION" --generate-notes
+            if ! gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              if [ -n "$NOTES_FILE" ]; then
+                gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" \
+                  --target "$GITHUB_SHA" --title "OpenReadest $VERSION" --notes-file "$NOTES_FILE"
+              else
+                gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" \
+                  --target "$GITHUB_SHA" --title "OpenReadest $VERSION" --generate-notes
+              fi
+            fi
           fi
 
   build-windows:
