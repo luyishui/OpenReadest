@@ -97,8 +97,7 @@ jobs:
           name: OpenReadest-windows-x64-setup
           path: |
             target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
-            target/x86_64-pc-windows-msvc/release/bundle/nsis/*.nsis.zip
-            target/x86_64-pc-windows-msvc/release/bundle/nsis/*.nsis.zip.sig
+            target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe.sig
           if-no-files-found: error
 
       - name: attach Windows installer to release
@@ -106,7 +105,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.release.outputs.version }}
         shell: bash
-        run: gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe target/x86_64-pc-windows-msvc/release/bundle/nsis/*.nsis.zip target/x86_64-pc-windows-msvc/release/bundle/nsis/*.nsis.zip.sig
+        run: gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe.sig
 
   build-linux:
     needs: release
@@ -167,16 +166,16 @@ jobs:
           name: OpenReadest-linux-x64
           path: |
             target/release/bundle/appimage/*.AppImage
-            target/release/bundle/appimage/*.AppImage.tar.gz
-            target/release/bundle/appimage/*.AppImage.tar.gz.sig
+            target/release/bundle/appimage/*.AppImage.sig
             target/release/bundle/deb/*.deb
+            target/release/bundle/deb/*.deb.sig
           if-no-files-found: error
 
       - name: attach Linux packages to release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.release.outputs.version }}
-        run: gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber target/release/bundle/appimage/*.AppImage target/release/bundle/appimage/*.AppImage.tar.gz target/release/bundle/appimage/*.AppImage.tar.gz.sig target/release/bundle/deb/*.deb
+        run: gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber target/release/bundle/appimage/*.AppImage target/release/bundle/appimage/*.AppImage.sig target/release/bundle/deb/*.deb target/release/bundle/deb/*.deb.sig
 
   build-android:
     needs: release
@@ -316,19 +315,19 @@ jobs:
         run: |
           set -euo pipefail
 
-          WIN_ZIP=$(find updater-assets -name '*.nsis.zip' -print -quit)
-          WIN_SIG=$(find updater-assets -name '*.nsis.zip.sig' -print -quit)
-          LINUX_TGZ=$(find updater-assets -name '*.AppImage.tar.gz' -print -quit)
-          LINUX_SIG=$(find updater-assets -name '*.AppImage.tar.gz.sig' -print -quit)
+          WIN_EXE=$(find updater-assets -name '*.exe' -print -quit)
+          WIN_SIG=$(find updater-assets -name '*.exe.sig' -print -quit)
+          LINUX_APPIMAGE=$(find updater-assets -name '*.AppImage' -print -quit)
+          LINUX_SIG=$(find updater-assets -name '*.AppImage.sig' -print -quit)
 
-          if [ -z "$WIN_ZIP" ] || [ -z "$WIN_SIG" ] || [ -z "$LINUX_TGZ" ] || [ -z "$LINUX_SIG" ]; then
+          if [ -z "$WIN_EXE" ] || [ -z "$WIN_SIG" ] || [ -z "$LINUX_APPIMAGE" ] || [ -z "$LINUX_SIG" ]; then
             echo "Missing updater artifacts"
             find updater-assets -maxdepth 5 -type f | sort
             exit 1
           fi
 
-          WIN_ZIP_NAME=$(basename "$WIN_ZIP")
-          LINUX_TGZ_NAME=$(basename "$LINUX_TGZ")
+          WIN_EXE_NAME=$(basename "$WIN_EXE")
+          LINUX_APPIMAGE_NAME=$(basename "$LINUX_APPIMAGE")
           WIN_SIG_VALUE=$(cat "$WIN_SIG")
           LINUX_SIG_VALUE=$(cat "$LINUX_SIG")
           NOTES=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
@@ -338,9 +337,9 @@ jobs:
             --arg version "$VERSION" \
             --arg notes "$NOTES" \
             --arg pub_date "$PUB_DATE" \
-            --arg win_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${WIN_ZIP_NAME}" \
+            --arg win_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${WIN_EXE_NAME}" \
             --arg win_sig "$WIN_SIG_VALUE" \
-            --arg linux_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${LINUX_TGZ_NAME}" \
+            --arg linux_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${LINUX_APPIMAGE_NAME}" \
             --arg linux_sig "$LINUX_SIG_VALUE" \
             --arg android_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/OpenReadest_${VERSION}_universal.apk" \
             '{
