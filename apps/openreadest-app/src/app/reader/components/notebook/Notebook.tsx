@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useBookDataStore } from '@/store/bookDataStore';
 import { useReaderStore } from '@/store/readerStore';
+import { useWordNotesStore } from '@/store/wordNotesStore';
 import { useSidebarStore } from '@/store/sidebarStore';
 import { useNotebookStore } from '@/store/notebookStore';
 import { useTranslation } from '@/hooks/useTranslation';
@@ -18,7 +19,11 @@ import { getBookDirFromLanguage } from '@/utils/book';
 import { Overlay } from '@/components/Overlay';
 import { saveSysSettings } from '@/helpers/settings';
 import { saveNoteScope } from '@/helpers/wordNotes';
-import { deleteBooknote } from '@/helpers/annotations';
+import {
+  deleteBooknote,
+  replaceBooknoteInViews,
+  upsertNotebookAnnotation,
+} from '@/helpers/annotations';
 import { resolveWordNote } from '@/utils/wordNotes';
 import { NOTE_PREFIX } from '@/types/view';
 import useShortcuts from '@/hooks/useShortcuts';
@@ -35,6 +40,7 @@ const Notebook: React.FC = ({}) => {
   const { updateAppTheme, safeAreaInsets } = useThemeStore();
   const { envConfig, appService } = useEnv();
   const { settings } = useSettingsStore();
+  const wordNotes = useWordNotesStore((s) => s.wordNotes);
   const { sideBarBookKey } = useSidebarStore();
   const { notebookWidth, isNotebookVisible, isNotebookPinned } = useNotebookStore();
   const { notebookNewAnnotation, notebookEditAnnotation, setNotebookPin } = useNotebookStore();
@@ -107,36 +113,67 @@ const Notebook: React.FC = ({}) => {
   const handleSaveNote = async (selection: TextSelection, note: string, allBooks: boolean) => {
     if (!sideBarBookKey) return;
     const view = getView(sideBarBookKey);
-    const config = getConfig(sideBarBookKey)!;
+    const config = getConfig(sideBarBookKey);
+    if (!config) return;
 
     const cfi = view?.getCFI(selection.index, selection.range);
     if (!cfi) return;
 
     const { booknotes: annotations = [] } = config;
-    const annotation = await saveNoteScope(
+    const previousBefore = annotations.find(
+      (entry) => !entry.deletedAt && entry.cfi === cfi && entry.style && !entry.note.trim(),
+    );
+    const shared = await saveNoteScope(
       envConfig,
       {
-        id: uniqueId(),
+        id: previousBefore?.id ?? uniqueId(),
         type: 'annotation',
         cfi,
         note,
         text: selection.text,
+        wordNoteId: previousBefore?.wordNoteId,
         style: settings.globalReadSettings.highlightStyle,
         color:
           settings.globalReadSettings.highlightStyles[settings.globalReadSettings.highlightStyle],
-        createdAt: Date.now(),
+        createdAt: previousBefore?.createdAt ?? Date.now(),
         updatedAt: Date.now(),
       },
       allBooks,
     );
-    for (const bookView of getViewsById(sideBarBookKey.split('-')[0]!)) {
-      bookView?.addAnnotation(annotation);
-      bookView?.addAnnotation({ ...annotation, value: `${NOTE_PREFIX}${annotation.cfi}` });
+    // Re-read after the async word-note write; a WebDAV sync or another note
+    // action may have replaced the book config in the meantime.
+    const latestConfig = getConfig(sideBarBookKey);
+    if (!latestConfig) return;
+    const latestAnnotations = latestConfig.booknotes ?? [];
+    const previous = latestAnnotations.find(
+      (entry) => !entry.deletedAt && entry.cfi === cfi && entry.style && !entry.note.trim(),
+    );
+    const { annotations: nextAnnotations, annotation } = upsertNotebookAnnotation(latestAnnotations, {
+      id: shared.id,
+      cfi,
+      text: selection.text,
+      note,
+      style: shared.style,
+      color: shared.color,
+      wordNoteId: shared.wordNoteId,
+    });
+    const views = getViewsById(sideBarBookKey.split('-')[0]!);
+    if (previous) {
+      const remainingAtCfi = nextAnnotations.filter(
+        (entry) => entry.cfi === cfi && entry.id !== annotation.id && !entry.deletedAt,
+      );
+      replaceBooknoteInViews(views, previous, annotation, remainingAtCfi);
+    } else {
+      for (const bookView of views) {
+        if (annotation.style) bookView?.addAnnotation(annotation);
+        if (annotation.note.trim()) {
+          bookView?.addAnnotation({ ...annotation, value: `${NOTE_PREFIX}${annotation.cfi}` });
+        }
+      }
     }
-    annotations.push(annotation);
-    const updatedConfig = updateBooknotes(sideBarBookKey, annotations);
+    const updatedConfig = updateBooknotes(sideBarBookKey, nextAnnotations);
     if (updatedConfig) {
-      saveConfig(envConfig, sideBarBookKey, updatedConfig, settings);
+      await saveConfig(envConfig, sideBarBookKey, updatedConfig, settings);
     }
     setNotebookNewAnnotation(null);
   };
@@ -156,23 +193,32 @@ const Notebook: React.FC = ({}) => {
       }
       return;
     }
-    const config = getConfig(sideBarBookKey)!;
-    const { booknotes: annotations = [] } = config;
-    const existingIndex = annotations.findIndex((item) => item.id === note.id);
-    if (existingIndex === -1) return;
-    note = await saveNoteScope(envConfig, { ...note, updatedAt: Date.now() }, allBooks);
-    annotations[existingIndex] = note;
-    for (const bookView of getViewsById(sideBarBookKey.split('-')[0]!)) {
-      bookView?.addAnnotation({ ...note, value: `${NOTE_PREFIX}${note.cfi}` }, true);
-      if (note.style) {
-        bookView?.addAnnotation(note, true);
-        bookView?.addAnnotation(note);
-      }
-      bookView?.addAnnotation({ ...note, value: `${NOTE_PREFIX}${note.cfi}` });
-    }
-    const updatedConfig = updateBooknotes(sideBarBookKey, annotations);
+    const latestConfig = getConfig(sideBarBookKey);
+    if (!latestConfig) return;
+    const latestAnnotations = latestConfig.booknotes ?? [];
+    if (!latestAnnotations.some((item) => item.id === note.id)) return;
+    const next = await saveNoteScope(envConfig, { ...note, updatedAt: Date.now() }, allBooks);
+    // Re-read after the async word-note write before merging into the array.
+    const afterConfig = getConfig(sideBarBookKey) ?? latestConfig;
+    const afterAnnotations = afterConfig.booknotes ?? latestAnnotations;
+    const afterIndex = afterAnnotations.findIndex((item) => item.id === next.id);
+    if (afterIndex === -1) return;
+    const previous = afterAnnotations[afterIndex]!;
+    const nextAnnotations = afterAnnotations.map((entry, index) =>
+      index === afterIndex ? next : entry,
+    );
+    const remainingAtCfi = nextAnnotations.filter(
+      (entry) => entry.cfi === next.cfi && entry.id !== next.id && !entry.deletedAt,
+    );
+    replaceBooknoteInViews(
+      getViewsById(sideBarBookKey.split('-')[0]!),
+      previous,
+      next,
+      remainingAtCfi,
+    );
+    const updatedConfig = updateBooknotes(sideBarBookKey, nextAnnotations);
     if (updatedConfig) {
-      saveConfig(envConfig, sideBarBookKey, updatedConfig, settings);
+      await saveConfig(envConfig, sideBarBookKey, updatedConfig, settings);
     }
     setNotebookEditAnnotation(null);
   };
@@ -201,7 +247,7 @@ const Notebook: React.FC = ({}) => {
   const { booknotes: allNotes = [] } = config || {};
   const annotationNotes = allNotes
     .filter((note) => note.type === 'annotation' && note.note && !note.deletedAt)
-    .map((note) => resolveWordNote(note, settings.wordNotes))
+    .map((note) => resolveWordNote(note, wordNotes))
     .sort((a, b) => b.createdAt - a.createdAt);
   const excerptNotes = allNotes
     .filter((note) => note.type === 'excerpt' && note.text && !note.deletedAt)

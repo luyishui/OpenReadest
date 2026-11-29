@@ -37,6 +37,12 @@ const reader = (initial: ReturnType<typeof book>[]) => {
 };
 
 describe('automatic word note overlays', () => {
+  const waitForDebouncedScan = async () => {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+  };
+
   it('updates matches after translated content changes and stops observing on unmount', async () => {
     const a = book('<p>read</p>');
     const { view } = reader([a]);
@@ -44,15 +50,18 @@ describe('automatic word note overlays', () => {
     await act(async () => {
       a.doc.body.insertAdjacentHTML('beforeend', '<p>Read read</p>');
     });
+    await waitForDebouncedScan();
     expect(a.marks.size).toBe(3);
     await act(async () => {
       a.doc.body.lastElementChild!.textContent = 'reader';
     });
+    await waitForDebouncedScan();
     expect(a.marks.size).toBe(1);
     unmount();
     await act(async () => {
       a.doc.body.textContent = 'read';
     });
+    await waitForDebouncedScan();
     expect(a.marks.size).toBe(0);
   });
   it('marks every match in all loaded chapters and removes marks when disabled', () => {
@@ -77,15 +86,17 @@ describe('automatic word note overlays', () => {
     await act(async () => {
       view.dispatchEvent(new CustomEvent('create-overlay'));
     });
+    await waitForDebouncedScan();
     expect(a.marks.size).toBe(0);
     expect(b.marks.size).toBe(2);
     await act(async () => {
       view.dispatchEvent(new CustomEvent('relocate'));
     });
+    await waitForDebouncedScan();
     expect(b.marks.size).toBe(2);
   });
 
-  it('shows the word note when an existing book highlight overlaps the same word', () => {
+  it('does not hijack a normal highlight click at the same text', () => {
     const a = book('<p>read</p>');
     const { view } = reader([a]);
     const show = vi.fn();
@@ -98,7 +109,7 @@ describe('automatic word note overlays', () => {
         }),
       );
     });
-    expect(show).toHaveBeenCalledWith(note, range, 0);
+    expect(show).not.toHaveBeenCalled();
   });
 
   it('opens the clicked match with the latest note after editing', () => {

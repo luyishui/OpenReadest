@@ -5,7 +5,7 @@ import { useResponsiveSize } from '@/hooks/useResponsiveSize';
 import { TextSelection } from '@/utils/sel';
 import { md5Fingerprint } from '@/utils/md5';
 import { BookNote } from '@/types/book';
-import { useSettingsStore } from '@/store/settingsStore';
+import { useWordNotesStore } from '@/store/wordNotesStore';
 import { getWordNoteById, normalizeWord, resolveWordNote } from '@/utils/wordNotes';
 import useShortcuts from '@/hooks/useShortcuts';
 import TextEditor, { TextEditorRef } from '@/components/TextEditor';
@@ -36,7 +36,7 @@ const NoteEditor: React.FC<NoteEditorProps> = ({ onSave, onEdit }) => {
 
   useEffect(() => {
     setError('');
-    const wordNotes = useSettingsStore.getState().settings.wordNotes ?? [];
+    const wordNotes = useWordNotesStore.getState().wordNotes;
     setAllBooks(Boolean(getWordNoteById(wordNotes, notebookEditAnnotation?.wordNoteId)));
     if (notebookEditAnnotation) {
       const noteText = resolveWordNote(notebookEditAnnotation, wordNotes).note;

@@ -11,6 +11,7 @@ import { SyncProvider } from '@/context/SyncContext';
 import { isTauriAppPlatform } from '@/services/environment';
 import { initSystemThemeListener, loadDataTheme } from '@/store/themeStore';
 import { useSettingsStore } from '@/store/settingsStore';
+import { useWordNotesStore } from '@/store/wordNotesStore';
 import { useSafeAreaInsets } from '@/hooks/useSafeAreaInsets';
 import { useDefaultIconSize } from '@/hooks/useResponsiveSize';
 import { useBackgroundTexture } from '@/hooks/useBackgroundTexture';
@@ -71,6 +72,14 @@ const Providers = ({ children }: { children: React.ReactNode }) => {
       });
     }
   }, [envConfig, appService, applyUILanguage, applyBackgroundTexture, applyEinkMode]);
+
+  useEffect(() => {
+    if (!appService) return;
+    void useWordNotesStore.getState().hydrate(appService);
+    const onFocus = () => void useWordNotesStore.getState().reload(appService);
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [appService]);
 
   // Make sure appService is available in all children components
   if (!appService) return;

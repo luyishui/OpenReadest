@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { FaSearch, FaTimes } from 'react-icons/fa';
 
 import { useBookDataStore } from '@/store/bookDataStore';
-import { useSettingsStore } from '@/store/settingsStore';
+import { useWordNotesStore } from '@/store/wordNotesStore';
 import { resolveWordNote } from '@/utils/wordNotes';
 import { useTranslation } from '@/hooks/useTranslation';
 import { BookNote } from '@/types/book';
@@ -112,7 +112,7 @@ const SearchBar: React.FC<SearchBarProps> = ({
     const { booknotes: allNotes = [] } = config;
     const validNotes = allNotes
       .filter((note) => !note.deletedAt)
-      .map((note) => resolveWordNote(note, useSettingsStore.getState().settings.wordNotes));
+      .map((note) => resolveWordNote(note, useWordNotesStore.getState().wordNotes));
 
     const results = filterNotes(validNotes, term);
     onSearchResultChange(results);

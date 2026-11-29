@@ -3,13 +3,14 @@ import { useBookDataStore } from '@/store/bookDataStore';
 import { useLibraryStore } from '@/store/libraryStore';
 import { useReaderStore } from '@/store/readerStore';
 import { useSettingsStore } from '@/store/settingsStore';
+import { useWordNotesStore } from '@/store/wordNotesStore';
 import { removeWordNote } from './wordNotes';
 import { getWordNoteById } from '@/utils/wordNotes';
 
 export const deleteWordNote = async (envConfig: EnvConfigType, id: string) => {
   const appService = await envConfig.getAppService();
   const settings = useSettingsStore.getState().settings;
-  const target = getWordNoteById(settings.wordNotes ?? [], id);
+  const target = getWordNoteById(useWordNotesStore.getState().wordNotes, id);
   const linkedIds = new Set([id, ...(target ? [target.id, ...(target.aliases ?? [])] : [])]);
   for (const book of useLibraryStore.getState().library) {
     if (book.deletedAt) continue;

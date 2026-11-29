@@ -239,4 +239,11 @@ describe('cross-book word notes over WebDAV', () => {
     expect((await syncWordNotesWithWebDav(dav, pc.store)).status).toBe('failed');
     expect(pc.read().wordNotes).toEqual([entry('a')]);
   });
+
+  it('does not create a remote file when both sides are empty', async () => {
+    const pc = device();
+    expect(await syncWordNotesWithWebDav(dav, pc.store)).toEqual({ status: 'unchanged' });
+    expect(dav.puts).toBe(0);
+    expect(dav.file).toBeNull();
+  });
 });

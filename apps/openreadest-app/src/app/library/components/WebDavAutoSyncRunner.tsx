@@ -1,6 +1,7 @@
 'use client';
 
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useEnv } from '@/context/EnvContext';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useLibraryStore } from '@/store/libraryStore';
@@ -16,17 +17,67 @@ import { useBookDataStore } from '@/store/bookDataStore';
 import { useReaderStore } from '@/store/readerStore';
 import { mergeWebDavJsonContent, stableStringify } from '@/services/webdav/sync/contentMerge';
 import type { BookConfig } from '@/types/book';
+import { isTauriAppPlatform } from '@/services/environment';
+import {
+  acquireSyncLease,
+  holdsSyncLease,
+  releaseSyncLease,
+  renewSyncLease,
+  SYNC_LEASE_KEY,
+  type SyncLeaseStorage,
+} from '@/services/webdav/sync/lease';
+import {
+  EVENT_DEBOUNCE_MS,
+  LEAVE_SYNC_MIN_INTERVAL_MS,
+  READER_READY_MIN_INTERVAL_MS,
+  buildLightSyncOptions,
+  canRunAtInterval,
+  hasUnsyncedProgress,
+  isLocalProgressNewer,
+  shouldRunEventSync,
+} from '@/services/webdav/sync/autoSyncPolicy';
+
+const LEASE_HEARTBEAT_MS = 30_000;
+
+type TickOptions = {
+  light?: boolean;
+};
 
 const shouldRun = () => {
   if (typeof navigator === 'undefined') return false;
   return navigator.onLine;
 };
 
+const createOwner = () => {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `sync-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+};
+
+const isReaderWindow = () => {
+  try {
+    if (isTauriAppPlatform()) return getCurrentWindow().label.startsWith('reader');
+  } catch {
+    // Fall through to the web check when the Tauri API is unavailable.
+  }
+  return typeof location !== 'undefined' && location.pathname.startsWith('/reader');
+};
+
+/**
+ * Merge two queued ticks without silently downgrading a full sync to a light
+ * one: any full request wins.
+ */
+const mergeTickOptions = (a: TickOptions | null, b: TickOptions = {}): TickOptions => ({
+  light: a ? Boolean(a.light && b.light) : Boolean(b.light),
+});
+
 const WebDavAutoSyncRunner = () => {
   const { appService, envConfig } = useEnv();
   const _ = useTranslation();
   const autoSyncEnabled = useWebDavStore((s) => s.autoSyncEnabled);
   const autoSyncIntervalMinutes = useWebDavStore((s) => s.autoSyncIntervalMinutes);
+  const ownerRef = useRef<string>('');
 
   useEffect(() => {
     // hydrate persisted profiles/settings so auto sync works without
@@ -40,119 +91,210 @@ const WebDavAutoSyncRunner = () => {
     if (!autoSyncEnabled) return;
     if (!appService) return;
 
-    let disposed = false;
-    let syncRequested = false;
-    let intervalHandle: ReturnType<typeof setInterval> | null = null;
-
-    const tick = async () => {
-      if (disposed || !shouldRun()) return;
-      const store = useWebDavStore.getState();
-      if (store.isSyncing) {
-        syncRequested = true;
-        return;
-      }
-      syncRequested = false;
-      const profile =
-        store.profiles.find((p) => p.id === store.activeProfileId) ?? store.profiles[0];
-      if (!profile?.serverUrl || !profile?.username) return;
-
-      // Part 4.1：已删（deletedAt 墓碑）的书也必须纳入同步项，由引擎按条目级
-      // 墓碑把删除传播到远端（删除远端书文件 + 写状态墓碑），library.json 的
-      // 全量上传则把 deletedAt 写入远端索引。仅当书库完全为空时才不跑同步。
-      const { library } = useLibraryStore.getState();
-      if (library.length === 0) return;
-      const books = library;
-
-      // 记录同步前 library.json 指纹，用于判断同步是否改写了本地索引
-      // （合并/下载墓碑），有变化时需从磁盘重载书库让墓碑在书架生效。
-      let libraryFingerprintBefore: string | undefined;
+    const owner = ownerRef.current || (ownerRef.current = createOwner());
+    const storage: SyncLeaseStorage | null =
+      typeof window !== 'undefined' ? window.localStorage : null;
+    // Drop only a clearly unparsable leftover lease. A valid foreign lease is
+    // left alone; a live owner renews it, an expired one is taken over by
+    // acquireSyncLease.
+    if (storage) {
       try {
-        libraryFingerprintBefore = (
-          await computeLocalFingerprint(appService, getLocalLibraryPath(), 'Books')
-        )?.md5;
+        const raw = storage.getItem(SYNC_LEASE_KEY);
+        if (raw && !raw.includes('"owner"')) storage.removeItem(SYNC_LEASE_KEY);
       } catch {
-        libraryFingerprintBefore = undefined;
+        // localStorage can throw in privacy modes; the runner still works
+        // single-window without the lease.
       }
+    }
 
-      store.setLastAutoSyncAttemptAt(Date.now());
-      // Part 4.5 互斥收口：手动同步可能在上方 await 期间启动（isSyncing 已
-      // 置位）。重查与 setSyncing 之间不能有 await，避免双引擎并发写同一份
-      // 同步状态（后者为 last-writer-wins，会产生重传抖动）。
-      if (useWebDavStore.getState().isSyncing) {
-        syncRequested = true;
-        return;
+    let disposed = false;
+    let pendingTick: TickOptions | null = null;
+    let intervalHandle: ReturnType<typeof setInterval> | null = null;
+    let leaveTimer: ReturnType<typeof setTimeout> | null = null;
+    let resumeTimer: ReturnType<typeof setTimeout> | null = null;
+    let readerReadyTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastSyncedProgressAt = 0;
+    let lastLeaveSyncAt = 0;
+    let lastReaderReadySyncAt = 0;
+    let lastEventAttemptAt = 0;
+
+    // Event cooldown must account for startup/periodic full syncs too; those
+    // only update the shared store timestamp, not this component's local one.
+    const eventCooldownAllows = (now: number) => {
+      const store = useWebDavStore.getState();
+      return shouldRunEventSync(
+        Math.max(lastEventAttemptAt, store.lastAutoSyncAttemptAt ?? 0),
+        store.lastSuccessAt,
+        now,
+      );
+    };
+
+    const openPrimaryViews = () =>
+      Object.values(useReaderStore.getState().viewStates).filter(
+        (state) => state.isPrimary && state.inited,
+      );
+
+    const openBooks = () => {
+      const seen = new Set<string>();
+      const books = [];
+      for (const state of openPrimaryViews()) {
+        const data = useBookDataStore.getState().getBookData(state.key);
+        if (!data?.book || seen.has(data.book.hash)) continue;
+        seen.add(data.book.hash);
+        books.push(data.book);
       }
-      useWebDavStore.getState().setSyncing(true);
-      try {
-        // Flush unsaved reading progress without rewriting unchanged configs.
-        const openBooks = Object.values(useReaderStore.getState().viewStates).filter(
-          (state) => state.isPrimary && state.inited,
-        );
-        for (const state of openBooks) {
-          const data = useBookDataStore.getState().getBookData(state.key);
-          if (!data?.book) continue;
-          const settings = useSettingsStore.getState().settings;
+      return books;
+    };
+
+    const maxOpenProgressAt = () =>
+      openPrimaryViews().reduce((max, state) => {
+        const config = useBookDataStore.getState().getConfig(state.key);
+        return Math.max(max, config?.progressUpdatedAt ?? config?.updatedAt ?? 0);
+      }, 0);
+
+    const flushOpenBooks = async (): Promise<number> => {
+      let flushed = 0;
+      const settings = useSettingsStore.getState().settings;
+      for (const state of openPrimaryViews()) {
+        if (disposed) break;
+        const data = useBookDataStore.getState().getBookData(state.key);
+        const config = useBookDataStore.getState().getConfig(state.key);
+        if (!data?.book || !config?.location) continue;
+        try {
           const disk = await appService.loadBookConfig(data.book, settings);
-          const config = useBookDataStore.getState().getConfig(state.key);
-          if (
-            config?.location &&
-            (!disk.location ||
-              (config.progressUpdatedAt ?? config.updatedAt ?? 0) >
-                (disk.progressUpdatedAt ?? disk.updatedAt ?? 0))
-          ) {
-            await useBookDataStore.getState().saveConfig(envConfig, state.key, config, settings);
-          }
+          if (!isLocalProgressNewer(config, disk)) continue;
+          await useBookDataStore.getState().saveConfig(envConfig, state.key, config, settings);
+          flushed += 1;
+        } catch {
+          // A single unreadable book must not stop the remaining flush.
         }
-        const { failures, conflicts } = await syncWebDavSelection(
-          appService,
-          profile,
-          {
-            books,
-            includeLibrary: true,
-            includeStatistics: isReadingStatsEnabled(useSettingsStore.getState().settings),
-            includeWordNotes: true,
-          },
-          {
-            onProgress: (p) => useWebDavStore.getState().setProgress(p),
-            onLog: (l) => useWebDavStore.getState().addLog(l),
-          },
-          { shouldCancel: () => disposed },
-        );
-        // a cancelled run (unmount or effect re-run) is partial, not a success
-        if (disposed) return;
-        // Adopt downloaded config in memory too, otherwise the next auto-save
-        // would write the stale position back over the synchronized file.
-        for (const state of Object.values(useReaderStore.getState().viewStates).filter(
-          (state) => state.isPrimary && state.inited,
-        )) {
-          const data = useBookDataStore.getState().getBookData(state.key);
-          const current = useBookDataStore.getState().getConfig(state.key);
-          if (!data?.book || !current || !useReaderStore.getState().getViewState(state.key)?.inited)
-            continue;
-          const disk = await appService.loadBookConfig(
-            data.book,
-            useSettingsStore.getState().settings,
-          );
-          const latest = useBookDataStore.getState().getConfig(state.key);
-          if (!latest) continue;
+      }
+      return flushed;
+    };
+
+    const adoptSyncedConfigs = async (): Promise<number> => {
+      const settings = useSettingsStore.getState().settings;
+      let syncedProgressAt = 0;
+      for (const state of openPrimaryViews()) {
+        if (disposed) return syncedProgressAt;
+        const data = useBookDataStore.getState().getBookData(state.key);
+        if (!data?.book) continue;
+        try {
+          // Read disk first, then snapshot memory: a page turn during the
+          // await must not be overwritten by an older in-memory clone.
+          const disk = await appService.loadBookConfig(data.book, settings);
+          const rawLatest = useBookDataStore.getState().getConfig(state.key);
+          if (!rawLatest || !useReaderStore.getState().getViewState(state.key)?.inited) continue;
+          const latest = JSON.parse(JSON.stringify(rawLatest)) as BookConfig;
+
           const result = mergeWebDavJsonContent(
             'book/config.json',
             JSON.stringify(latest),
             JSON.stringify(disk),
           );
-          if (!result) continue;
-          const merged = result.value as BookConfig;
-          const moved = merged.location && merged.location !== latest.location;
+          const merged =
+            (result?.value as BookConfig | undefined) ??
+            (isLocalProgressNewer(disk, latest) ? disk : latest);
+
+          const latestV = latest.progressUpdatedAt ?? latest.updatedAt ?? 0;
+          const diskV = disk.progressUpdatedAt ?? disk.updatedAt ?? 0;
+          syncedProgressAt = Math.max(syncedProgressAt, diskV);
+          const mergedDiffersFromDisk = result
+            ? result.text !== stableStringify(disk)
+            : stableStringify(merged) !== stableStringify(disk);
+
+          const current = useBookDataStore.getState().getConfig(state.key);
+          if (!current) continue;
+          // setConfig uses Object.assign and cannot delete keys. Remove the
+          // synced progress fields first so a dropped xpointer does not linger.
+          for (const field of ['location', 'progress', 'xpointer', 'progressUpdatedAt'] as const) {
+            delete (current as unknown as Record<string, unknown>)[field];
+          }
           useBookDataStore.getState().setConfig(state.key, merged);
-          if (moved) {
-            await useReaderStore.getState().applySyncedProgress(data.id, merged.location!);
+
+          if (merged.location && merged.location !== latest.location) {
+            try {
+              await useReaderStore.getState().applySyncedProgress(data.id, merged.location);
+            } catch {
+              // A closed view or a bad CFI must not abort the whole round.
+            }
           }
-          if (moved || result.text !== stableStringify(disk)) {
-            await useBookDataStore
-              .getState()
-              .saveConfig(envConfig, state.key, merged, useSettingsStore.getState().settings);
+
+          if (latestV > diskV || mergedDiffersFromDisk) {
+            await appService.saveBookConfig(data.book, merged, settings);
           }
+        } catch {
+          // Per-book isolation: one broken config must not skip the rest,
+          // including lastSuccessAt bookkeeping.
         }
+      }
+      return syncedProgressAt;
+    };
+
+    const runSync = async (opts: TickOptions) => {
+      const light = Boolean(opts.light);
+      const store = useWebDavStore.getState();
+      const profile =
+        store.profiles.find((p) => p.id === store.activeProfileId) ?? store.profiles[0];
+      if (!profile?.serverUrl || !profile?.username) return;
+
+      const books = light ? openBooks() : useLibraryStore.getState().library;
+      if (books.length === 0) return;
+
+      let libraryFingerprintBefore: string | undefined;
+      if (!light) {
+        try {
+          libraryFingerprintBefore = (
+            await computeLocalFingerprint(appService, getLocalLibraryPath(), 'Books')
+          )?.md5;
+        } catch {
+          libraryFingerprintBefore = undefined;
+        }
+      }
+
+      store.setLastAutoSyncAttemptAt(Date.now());
+      // Re-check after the await above and set the flag with no intervening
+      // await, otherwise a manual sync can start in the gap.
+      if (useWebDavStore.getState().isSyncing) {
+        pendingTick = mergeTickOptions(pendingTick, opts);
+        return;
+      }
+      useWebDavStore.getState().setSyncing(true);
+      let cancelled = false;
+      try {
+        await flushOpenBooks();
+
+        const { failures, conflicts } = await syncWebDavSelection(
+          appService,
+          profile,
+          light
+            ? { books, ...buildLightSyncOptions() }
+            : {
+                books,
+                includeLibrary: true,
+                includeStatistics: isReadingStatsEnabled(useSettingsStore.getState().settings),
+                includeWordNotes: true,
+              },
+          {
+            onProgress: (p) => useWebDavStore.getState().setProgress(p),
+            onLog: (l) => useWebDavStore.getState().addLog(l),
+          },
+          {
+            shouldCancel: () => {
+              if (disposed || !holdsSyncLease(storage, owner)) {
+                cancelled = true;
+                return true;
+              }
+              return false;
+            },
+          },
+        );
+        // a cancelled run (unmount, effect re-run, or lost lease) is partial,
+        // not a success
+        if (disposed || cancelled || !holdsSyncLease(storage, owner)) return;
+
+        const syncedThrough = await adoptSyncedConfigs();
+
         if (conflicts.length > 0) {
           // manual 冲突策略下冲突项不会自动解决：不记成功（下次仍会尝试），
           // 冲突列表并入 store 供同步窗口处理（Part 4.4），不再静默跳过。
@@ -170,31 +312,38 @@ const WebDavAutoSyncRunner = () => {
           eventDispatcher.dispatch('toast', { message: _('WebDAV 自动同步失败'), type: 'warning' });
         }
         if (conflicts.length === 0 && failures.length === 0) {
-          useWebDavStore.getState().setLastSuccessAt(Date.now());
-          // 自动同步覆盖全库（含墓碑书）：全量扫描未检出冲突 → 清理已收敛的
-          // 历史冲突条目（可能已被其他设备解决）。只清当前同步 profile 的：
-          // 其他 profile 的冲突未经本轮扫描，可能仍未解决，必须保留。
-          useWebDavStore
-            .getState()
-            .setConflicts(
-              useWebDavStore.getState().conflicts.filter((c) => c.profileId !== profile.id),
-            );
+          // Only a fully successful round marks the current progress as
+          // synced; otherwise a leave/focus event retries the upload.
+          lastSyncedProgressAt = syncedThrough;
+          // Only a full round scans every profile item, so only it may clear
+          // resolved conflicts; a light round must not erase other books'
+          // conflicts it never looked at.
+          if (!light) {
+            useWebDavStore.getState().setLastSuccessAt(Date.now());
+            useWebDavStore
+              .getState()
+              .setConflicts(
+                useWebDavStore.getState().conflicts.filter((c) => c.profileId !== profile.id),
+              );
+          }
         }
 
-        // 同步可能改写本地 library.json（合并或下载远端墓碑）：即使本轮存在
-        // 失败/冲突，只要本地索引实际变化，也要重载书架，否则墓碑已落盘而
-        // 书架仍是旧数据（review 跟进项：陈旧书架）。
-        let libraryFingerprintAfter: string | undefined;
-        try {
-          libraryFingerprintAfter = (
-            await computeLocalFingerprint(appService, getLocalLibraryPath(), 'Books')
-          )?.md5;
-        } catch {
-          libraryFingerprintAfter = undefined;
-        }
-        if (libraryFingerprintBefore !== libraryFingerprintAfter) {
-          const refreshed = await appService.loadLibraryBooks();
-          useLibraryStore.getState().setLibrary(refreshed);
+        if (!light) {
+          // 同步可能改写本地 library.json（合并或下载远端墓碑）：即使本轮存在
+          // 失败/冲突，只要本地索引实际变化，也要重载书架，否则墓碑已落盘而
+          // 书架仍是旧数据（review 跟进项：陈旧书架）。
+          let libraryFingerprintAfter: string | undefined;
+          try {
+            libraryFingerprintAfter = (
+              await computeLocalFingerprint(appService, getLocalLibraryPath(), 'Books')
+            )?.md5;
+          } catch {
+            libraryFingerprintAfter = undefined;
+          }
+          if (libraryFingerprintBefore !== libraryFingerprintAfter) {
+            const refreshed = await appService.loadLibraryBooks();
+            useLibraryStore.getState().setLibrary(refreshed);
+          }
         }
       } catch {
         if (!disposed) {
@@ -204,45 +353,143 @@ const WebDavAutoSyncRunner = () => {
           });
         }
       } finally {
+        // Must happen before the outer finally releases the lease and replays
+        // a pending tick, otherwise the replay sees isSyncing === true and is
+        // swallowed.
         useWebDavStore.getState().setSyncing(false);
-        if (syncRequested && !disposed) void tick();
       }
     };
 
+    const tick = async (opts: TickOptions = {}) => {
+      if (disposed || !shouldRun()) return;
+      if (useWebDavStore.getState().isSyncing) {
+        pendingTick = mergeTickOptions(pendingTick, opts);
+        return;
+      }
+      if (!acquireSyncLease(storage, owner)) return;
+      const heartbeat = setInterval(() => renewSyncLease(storage, owner), LEASE_HEARTBEAT_MS);
+      try {
+        await runSync(opts);
+      } finally {
+        clearInterval(heartbeat);
+        releaseSyncLease(storage, owner);
+        const next = pendingTick;
+        pendingTick = null;
+        if (next && !disposed) void tick(next);
+      }
+    };
+
+    const handleLeave = async () => {
+      if (disposed) return;
+      const flushed = await flushOpenBooks();
+      const latest = maxOpenProgressAt();
+      if (flushed === 0 && !hasUnsyncedProgress(latest, lastSyncedProgressAt)) return;
+      const now = Date.now();
+      if (!canRunAtInterval(lastLeaveSyncAt, now, LEAVE_SYNC_MIN_INTERVAL_MS)) return;
+      lastLeaveSyncAt = now;
+      lastEventAttemptAt = now;
+      void tick({ light: true });
+    };
+
+    const onLeave = () => {
+      if (leaveTimer) clearTimeout(leaveTimer);
+      leaveTimer = setTimeout(() => {
+        leaveTimer = null;
+        void handleLeave();
+      }, 300);
+    };
+
+    const onResume = () => {
+      if (resumeTimer) clearTimeout(resumeTimer);
+      resumeTimer = setTimeout(() => {
+        resumeTimer = null;
+        if (disposed) return;
+        const now = Date.now();
+        if (!eventCooldownAllows(now)) return;
+        lastEventAttemptAt = now;
+        void tick({ light: true });
+      }, EVENT_DEBOUNCE_MS);
+    };
+
+    const onReaderReady = () => {
+      if (readerReadyTimer) clearTimeout(readerReadyTimer);
+      readerReadyTimer = setTimeout(() => {
+        readerReadyTimer = null;
+        if (disposed) return;
+        const now = Date.now();
+        if (!canRunAtInterval(lastReaderReadySyncAt, now, READER_READY_MIN_INTERVAL_MS)) return;
+        lastReaderReadySyncAt = now;
+        lastEventAttemptAt = now;
+        void tick({ light: true });
+      }, 300);
+    };
+
+    const onOnline = () => {
+      if (disposed) return;
+      const now = Date.now();
+      if (!eventCooldownAllows(now)) return;
+      lastEventAttemptAt = now;
+      void tick();
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') onLeave();
+      else onResume();
+    };
+
     const ms = Math.max(5, autoSyncIntervalMinutes) * 60 * 1000;
-    // A recent local success says nothing about progress on the other device.
-    const timeoutHandle = setTimeout(() => {
-      tick();
-      intervalHandle = setInterval(() => tick(), ms);
-    }, 0);
+    if (isReaderWindow()) {
+      // Reader windows only need the currently open book; wait for the reader
+      // ready signal instead of firing a full-library sync on every window.
+      intervalHandle = setInterval(() => void tick(), ms);
+      // If the view was already inited before this effect subscribed, the
+      // transition event is gone; pull the open book once on mount.
+      if (openBooks().length > 0) onReaderReady();
+    } else {
+      const now = Date.now();
+      if (eventCooldownAllows(now)) {
+        void tick();
+      }
+      intervalHandle = setInterval(() => void tick(), ms);
+    }
+
     const unsubscribeLibrary = useLibraryStore.subscribe((state, previous) => {
-      if (state.library.length > 0 && previous.library.length === 0) void tick();
+      if (!(state.library.length > 0 && previous.library.length === 0)) return;
+      if (isReaderWindow()) {
+        // Reader.tsx loads the full library on mount; a reader window must
+        // never turn that into a full-library sync.
+        if (openBooks().length > 0) onReaderReady();
+        return;
+      }
+      const now = Date.now();
+      if (!eventCooldownAllows(now)) return;
+      lastEventAttemptAt = now;
+      void tick();
     });
     const unsubscribeReader = useReaderStore.subscribe((state, previous) => {
       const opened = Object.entries(state.viewStates).some(
         ([key, view]) => view.isPrimary && view.inited && !previous.viewStates[key]?.inited,
       );
-      if (opened) void tick();
+      if (opened) onReaderReady();
     });
-    const onResume = () => {
-      if (document.visibilityState === 'visible') void tick();
-    };
-    const onLeave = () => void tick();
     window.addEventListener('focus', onResume);
     window.addEventListener('blur', onLeave);
-    window.addEventListener('online', onResume);
-    document.addEventListener('visibilitychange', onLeave);
+    window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     return () => {
       disposed = true;
-      clearTimeout(timeoutHandle);
       if (intervalHandle) clearInterval(intervalHandle);
+      if (leaveTimer) clearTimeout(leaveTimer);
+      if (resumeTimer) clearTimeout(resumeTimer);
+      if (readerReadyTimer) clearTimeout(readerReadyTimer);
       unsubscribeLibrary();
       unsubscribeReader();
       window.removeEventListener('focus', onResume);
       window.removeEventListener('blur', onLeave);
-      window.removeEventListener('online', onResume);
-      document.removeEventListener('visibilitychange', onLeave);
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      releaseSyncLease(storage, owner);
     };
   }, [autoSyncEnabled, autoSyncIntervalMinutes, appService, envConfig, _]);
 

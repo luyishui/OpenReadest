@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import NoteEditor from '@/app/reader/components/notebook/NoteEditor';
 import { useNotebookStore } from '@/store/notebookStore';
-import { useSettingsStore } from '@/store/settingsStore';
+import { useWordNotesStore } from '@/store/wordNotesStore';
 import type { TextSelection } from '@/utils/sel';
 
 vi.mock('@/hooks/useTranslation', () => ({ useTranslation: () => (key: string) => key }));
@@ -24,8 +24,11 @@ beforeEach(() => {
     notebookEditAnnotation: null,
     notebookAnnotationDrafts: {},
   });
-  useSettingsStore.setState({
-    settings: { ...useSettingsStore.getState().settings, wordNotes: [] },
+  useWordNotesStore.setState({
+    wordNotes: [],
+    wordNoteTombstones: [],
+    hydrated: true,
+    corrupt: false,
   });
 });
 afterEach(cleanup);
@@ -74,13 +77,13 @@ describe('word note scope in the editor', () => {
       updatedAt: 1,
     };
     useNotebookStore.setState({ notebookNewAnnotation: null, notebookEditAnnotation: local });
-    useSettingsStore.setState({
-      settings: {
-        ...useSettingsStore.getState().settings,
-        wordNotes: [
-          { id: 'shared', word: 'read', note: 'current pronunciation', createdAt: 1, updatedAt: 2 },
-        ],
-      },
+    useWordNotesStore.setState({
+      wordNotes: [
+        { id: 'shared', word: 'read', note: 'current pronunciation', createdAt: 1, updatedAt: 2 },
+      ],
+      wordNoteTombstones: [],
+      hydrated: true,
+      corrupt: false,
     });
     const onEdit = vi.fn().mockResolvedValue(undefined);
     render(<NoteEditor onSave={vi.fn()} onEdit={onEdit} />);

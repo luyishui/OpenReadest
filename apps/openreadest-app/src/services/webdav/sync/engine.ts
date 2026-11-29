@@ -12,7 +12,6 @@ import {
 import { computeLocalFingerprint, LocalFingerprint } from './fingerprint';
 import { mergeWebDavJsonContent } from './contentMerge';
 import { stripDeviceLocalFieldsFromJsonText } from './deviceFields';
-import { WORD_NOTES_SYNC_KEY, syncWordNotesWithWebDav } from './wordNotesSync';
 import {
   areLocalFingerprintsEqual,
   createEmptyWebDavSyncState,
@@ -47,6 +46,7 @@ import {
   STATISTICS_SYNC_KEY,
   syncStatisticsWithWebDav,
 } from '@/services/statistics/statisticsSync';
+import { WORD_NOTES_SYNC_KEY, syncWordNotesWithWebDav } from './wordNotesSync';
 
 type SyncCallbacks = {
   onProgress?: (progress: WebDavSyncProgress) => void;
@@ -62,8 +62,7 @@ type SyncControl = {
 /**
  * 远端探测（PROPFIND）的兜底间隔。
  * 增量短路：对"本地未变且远端指纹已知"的条目，在 remoteProbeAt 之后的时间窗内
- * 对二进制文件跳过 PROPFIND，直接信任状态里缓存的远端指纹；JSON 每轮探测。
- * 超过窗口后强制重新探测，
+ * 跳过 PROPFIND，直接信任状态里缓存的远端指纹；超过窗口后强制重新探测，
  * 保证远端被其他设备/外部工具改动时仍可被检测（检测延迟 ≤ 本间隔）。
  * 0 表示关闭短路（每轮全量探测），测试与手动严格场景可用。
  */
@@ -340,19 +339,6 @@ const writeLocalState = async (appService: AppService, state: WebDavSyncStateV1)
   await appService.writeFile(path, 'Settings', JSON.stringify(state));
 };
 
-const retainDeviceBaselines = (
-  local: WebDavSyncStateV1,
-  shared: WebDavSyncStateV1,
-  verifiedKeys: Iterable<string>,
-): WebDavSyncStateV1 => {
-  const entries = { ...local.entries };
-  for (const key of verifiedKeys) {
-    if (shared.entries[key]) entries[key] = shared.entries[key];
-    else delete entries[key];
-  }
-  return { ...shared, entries };
-};
-
 /**
  * 远端同步状态读取结果的三态语义：
  * - unknown=false：读到了合法的 v1 状态，或远端确实还没有状态文件
@@ -564,7 +550,7 @@ export const syncWebDavSelection = async (
      * 「启用阅读统计」设置传入 false 即跳过。dryRun 时不同步。
      */
     includeStatistics?: boolean;
-    /** Include cross-book entries and deletion tombstones in a bidirectional sync. */
+    /** Include cross-book word notes in a bidirectional sync. */
     includeWordNotes?: boolean;
     dryRun?: boolean;
     /**
@@ -599,15 +585,15 @@ export const syncWebDavSelection = async (
   const localState = upgradeLegacyLocalState(localStateRaw);
   const remoteStateRead = await readRemoteState(client);
   const remoteState = remoteStateRead.state;
-  const state = mergeWebDavSyncStates(localState, remoteState);
-  const verifiedKeys = new Set<string>();
+  const state = buildDeviceWebDavSyncBase(localState, remoteState);
 
   const includeLibrary = options.includeLibrary ?? true;
   const includeBookFiles = options.includeBookFiles ?? true;
   const includeConfig = options.includeConfig ?? true;
   const includeCovers = options.includeCovers ?? true;
   const includeStatistics = (options.includeStatistics ?? true) && !options.dryRun;
-  const includeWordNotes = options.includeWordNotes && !options.dryRun;
+  const includeWordNotes = (options.includeWordNotes ?? false) && !options.dryRun;
+  const syncMode: WebDavSyncMode = options.direction ?? 'both';
 
   // 书目文件条目额外携带该书在本地书架（library.json）中的存活状态：
   // 「移除设备副本」（deleteAction:'local'）只删 bookFile、保留书架活条目，
@@ -754,7 +740,6 @@ export const syncWebDavSelection = async (
         // 删除前的旧文件 → 应用删除
         try {
           await appService.deleteFile(localPath, 'Books');
-          verifiedKeys.add(key);
           log('download', key, 'completed', '已应用远端删除墓碑');
         } catch (error) {
           log('download', key, 'failed', (error as Error).message || '本地删除失败');
@@ -788,11 +773,7 @@ export const syncWebDavSelection = async (
     progress.currentPath = item.key;
     callbacks?.onProgress?.({ ...progress });
 
-    const baseEntry = state.entries[item.key] ?? {};
-    // Shared state carries other devices' fingerprints. Only this device's
-    // last successful sync can establish whether its local/remote files changed.
-    // Keep merged state for tombstones and publishing converged entries.
-    const deviceEntry = localState.entries[item.key];
+    let baseEntry = state.entries[item.key] ?? {};
     let localFingerprint: LocalFingerprint | null = null;
     if (item.localPath) {
       try {
@@ -800,7 +781,10 @@ export const syncWebDavSelection = async (
           appService,
           item.localPath,
           'Books',
-          deviceEntry?.local,
+          // unverified 基准可能来自其它设备：它的 md5/size/mtime 不能作为
+          // "本地文件自上次同步未变"的捷径依据（size+mtime 恰好相同时会把
+          // 外设备 md5 原样带回来），必须按当前本地文件重新计算指纹。
+          baseEntry.unverified ? undefined : baseEntry.local,
         );
       } catch {
         // 本地读取失败（IO 抖动/权限）：跳过该条目并保持状态不变，
@@ -843,7 +827,7 @@ export const syncWebDavSelection = async (
     const markerOwnerOnly = isLocalAuthoritativeOwnerOnly(baseEntry.localAuthoritativeAt);
     const localExists = !!localFingerprint;
     const localChanged =
-      localExists && !areLocalFingerprintsEqual(localFingerprint ?? undefined, deviceEntry?.local);
+      localExists && !areLocalFingerprintsEqual(localFingerprint ?? undefined, baseEntry.local);
 
     // 增量短路：仅当"本地文件存在且自上次同步未变 + 远端指纹已知（上次完整同步
     // 验证过） + 条目无墓碑 + 远端在最近 remoteProbeAt 时间窗内被实际探测过"时，
@@ -854,20 +838,24 @@ export const syncWebDavSelection = async (
     // 重新探测远端，确认它还是不是标记时记录的那个坏对象。
     const probeIntervalMs = options.remoteProbeIntervalMs ?? DEFAULT_REMOTE_PROBE_INTERVAL_MS;
     const remoteProbeFresh =
-      typeof deviceEntry?.remoteProbeAt === 'number' &&
-      Date.now() - deviceEntry.remoteProbeAt < probeIntervalMs;
+      typeof baseEntry.remoteProbeAt === 'number' &&
+      Date.now() - baseEntry.remoteProbeAt < probeIntervalMs;
     const canSkipRemoteProbe =
+      // JSON files (config.json / library.json) carry progress and notes, so a
+      // cached probe could hide a newer reading position for up to the probe
+      // interval. Always probe JSON; binaries keep the incremental shortcut.
       !isJsonPath(item.remotePath) &&
+      !markerActive &&
       !!localFingerprint &&
       !baseEntry.deletedAt &&
-      !!deviceEntry?.remote &&
+      !!baseEntry.remote &&
       !localChanged &&
       remoteProbeFresh;
 
     let remoteSnapshot: RemoteProbeResult;
     let remoteProbeAt: number | undefined;
     if (canSkipRemoteProbe) {
-      remoteSnapshot = { kind: 'found', fingerprint: deviceEntry!.remote! };
+      remoteSnapshot = { kind: 'found', fingerprint: baseEntry.remote! };
     } else {
       remoteSnapshot = await readRemoteFingerprint(client, item.remotePath);
       if (remoteSnapshot.kind === 'unknown') {
@@ -890,7 +878,7 @@ export const syncWebDavSelection = async (
       remoteSnapshot.kind === 'found' ? remoteSnapshot.fingerprint : undefined;
     const remoteExists = remoteSnapshot.kind === 'found';
     const remoteChanged =
-      remoteExists && !areRemoteFingerprintsEqual(remoteFingerprint, deviceEntry?.remote);
+      remoteExists && !areRemoteFingerprintsEqual(remoteFingerprint, baseEntry.remote);
 
     // 修复前必须重新探测远端（markerActive 时上面已强制 PROPFIND）：
     // - 远端指纹已不是标记时观察到的那个坏对象 → 别人已经修复/改写过（或远端被
@@ -1019,22 +1007,33 @@ export const syncWebDavSelection = async (
       }
     };
 
-    const mergeJson = async (): Promise<boolean> => {
-      if (!item.localPath || !isJsonPath(item.localPath)) return false;
+    type MergeOutcome = 'merged' | 'unmergeable' | 'not-applicable' | 'failed';
+
+    const mergeJson = async (): Promise<MergeOutcome> => {
+      if (!item.localPath || !isJsonPath(item.localPath)) return 'not-applicable';
       if (options.dryRun) {
         log('upload', item.key, 'skipped', '模拟合并');
-        return true;
+        return 'merged';
       }
       try {
         const localText = (await appService.readFile(item.localPath, 'Books', 'text')) as string;
         const remoteResponse = await client.get(item.remotePath);
-        if (!remoteResponse.ok || !remoteResponse.data) return false;
+        if (!remoteResponse.ok || !remoteResponse.data) {
+          operationFailed = true;
+          log(
+            'upload',
+            item.key,
+            'failed',
+            remoteResponse.error || `读取远端内容失败（${remoteResponse.status || '未知错误'}）`,
+          );
+          return 'failed';
+        }
         // Part 4.3：合并前先剥离远端内容中的设备残留字段——旧远端数据可能
         // 携带其他设备的 filePath，不能经合并写进本设备；本地文本保持原样
         //（本设备自己的 filePath/downloadedAt 等字段要留在本地）。
         const remoteText = stripSyncJson(item.key, new TextDecoder().decode(remoteResponse.data));
         const merged = mergeWebDavJsonContent(item.key, localText, remoteText);
-        if (!merged) return false;
+        if (!merged) return 'unmergeable';
 
         // 上传内容同样剥离（合并结果包含本地原始字段）；写入本地的是未
         // 剥离的合并结果。两条链路的指纹各自独立记录，无重传抖动。
@@ -1051,20 +1050,20 @@ export const syncWebDavSelection = async (
         if (!uploadResult.ok) {
           operationFailed = true;
           log('upload', item.key, 'failed', uploadResult.error || '合并上传失败');
-          return true;
+          return 'failed';
         }
         await appService.writeFile(item.localPath, 'Books', merged.text);
         completedTransfer = 'merge';
         log('upload', item.key, 'completed', '已合并两端内容');
-        return true;
+        return 'merged';
       } catch (error) {
         operationFailed = true;
         log('upload', item.key, 'failed', (error as Error).message || '内容合并失败');
-        return true;
+        return 'failed';
       }
     };
 
-    const synchronizedBefore = !!deviceEntry?.local && !!deviceEntry.remote && !baseEntry.deletedAt;
+    const synchronizedBefore = !!baseEntry.local && !!baseEntry.remote && !baseEntry.deletedAt;
     // 「移除设备副本」（deleteAction:'local'）只删 bookFile、保留书架活条目
     // （无 deletedAt），是「未下载」语义而非删除语义。localDeletion 需要本地
     // 显式删除的证据：书目文件条目仅当 bookDeletedAt 存在（用户在书架删书）
@@ -1181,7 +1180,6 @@ export const syncWebDavSelection = async (
           updatedAt: bumpUpdatedAt(baseEntry),
           ...(observedTombstone ? { observed: true } : {}),
         };
-        verifiedKeys.add(item.key);
         stateDirty = true;
         deletionHandled = true;
       } catch (error) {
@@ -1260,19 +1258,7 @@ export const syncWebDavSelection = async (
       tombstoneForCleanup
     ) {
       await markDeleted();
-    } else if (
-      localExists &&
-      remoteExists &&
-      isJsonPath(item.remotePath) &&
-      (localChanged || remoteChanged)
-    ) {
-      // Even a one-sided save can contain an older reading position. Merge
-      // config fields by their own versions instead of replacing the whole file.
-      if (!(await mergeJson())) {
-        operationFailed = true;
-        log('download', item.key, 'failed', 'JSON 内容合并不可用，已保留两端文件');
-      }
-    } else if (localChanged && remoteChanged) {
+    } else if (abandonedRemoteSizeMismatch || (localChanged && remoteChanged)) {
       const conflict: WebDavConflictItem = {
         // 冲突必须归属检出它的 profile：resolve 用该 profile 的服务器/凭据
         // 收敛，跨 profile 错配会把本地内容上传到错误的服务器。
@@ -1281,7 +1267,12 @@ export const syncWebDavSelection = async (
         local: localFingerprint ?? undefined,
         remote: remoteFingerprint,
       };
-      if (profile.conflictStrategy === 'manual') {
+      const outcome = await mergeJson();
+      if (outcome === 'merged' || outcome === 'failed') {
+        // merged: converged. failed: mergeJson already set operationFailed and
+        // logged exactly one failure; fall through so the loop-end progress
+        // increment still runs.
+      } else if (profile.conflictStrategy === 'manual') {
         conflicts.push(conflict);
         log('download', item.key, 'conflict', '检测到冲突');
         progress.completedItems += 1;
@@ -1301,19 +1292,33 @@ export const syncWebDavSelection = async (
     } else if (!localExists && remoteExists) {
       await download();
     } else if (localChanged && !remoteChanged) {
-      if (isLibraryJsonItem(item.key) && remoteExists) {
-        // 书库索引绝不整体覆盖远端：旧版本写入的本地状态可能混有其他设备的
-        // local 指纹，会把未变的本地索引误判为变更；内容级合并既保留本地新条目，
-        // 也不会抹掉远端的其他设备新书与墓碑。
-        const merged = await mergeJson();
-        if (!merged) {
-          log('upload', item.key, 'skipped', 'library.json 合并不可用，已跳过本轮');
+      const canContentMerge =
+        syncMode === 'both' && remoteExists && isJsonPath(item.remotePath);
+      if (canContentMerge) {
+        // A stale periodic/layout save may carry an older location. Merge
+        // before uploading so a newer remote reading position is not
+        // overwritten. failed is already logged by mergeJson and never
+        // overwrites either side; unmergeable is skipped conservatively.
+        const outcome = await mergeJson();
+        if (outcome === 'unmergeable' || outcome === 'not-applicable') {
+          log('upload', item.key, 'skipped', '内容合并不可用，已跳过本轮');
         }
       } else {
         await upload();
       }
     } else if (!localChanged && remoteChanged) {
-      await download();
+      const canContentMerge =
+        syncMode === 'both' && localExists && isJsonPath(item.remotePath);
+      if (canContentMerge) {
+        // Remote layout edits can carry an older location; merge instead of
+        // downloading over a newer local reading position.
+        const outcome = await mergeJson();
+        if (outcome === 'unmergeable' || outcome === 'not-applicable') {
+          log('download', item.key, 'skipped', '内容合并不可用，已跳过本轮');
+        }
+      } else {
+        await download();
+      }
     } else {
       log('upload', item.key, 'skipped', '无需同步');
     }
@@ -1436,22 +1441,23 @@ export const syncWebDavSelection = async (
           state.entries[item.key] = updatedEntry;
           stateDirty = true;
         }
-        verifiedKeys.add(item.key);
       }
     } else if (
       !options.dryRun &&
       !deletionHandled &&
       !operationFailed &&
       !completedTransfer &&
-      remoteProbeAt
+      remoteProbeAt &&
+      // JSON always bypasses the probe cache, so refreshing remoteProbeAt for
+      // it would dirty the sync state on every round for no benefit.
+      !isJsonPath(item.remotePath)
     ) {
       // 本轮做了远端探测但无需传输（保持同步）：只刷新探测时间戳，
       // 使后续轮次可命中增量短路；不改动 local/remote 指纹（探测结果
       // 与传输无关时不应覆盖缓存，避免掩盖远端变化信号）。
-      const current = deviceEntry;
+      const current = state.entries[item.key];
       if (current && (current.remoteProbeAt ?? 0) < remoteProbeAt) {
         state.entries[item.key] = { ...current, remoteProbeAt };
-        verifiedKeys.add(item.key);
         stateDirty = true;
       }
     }
@@ -1460,7 +1466,8 @@ export const syncWebDavSelection = async (
     callbacks?.onProgress?.({ ...progress });
   }
 
-  if (includeWordNotes) {
+  // 跨书词条独立文件：严格 schema 校验 + 强 ETag If-Match，只在双向/自动同步运行。
+  if (includeWordNotes && !control?.shouldCancel?.()) {
     while (control?.shouldPause?.() && control?.waitUntilResumed && !control?.shouldCancel?.()) {
       await control.waitUntilResumed();
     }
@@ -1557,8 +1564,6 @@ export const syncWebDavSelection = async (
           'failed',
           remoteStateResult.error || '写入远端同步状态失败',
         );
-      } else {
-        await writeLocalState(appService, retainDeviceBaselines(localState, state, verifiedKeys));
       }
     }
   }
@@ -1856,14 +1861,6 @@ export const resolveWebDavConflicts = async (
           : r,
       );
     }
-    await writeLocalState(
-      appService,
-      retainDeviceBaselines(
-        localState,
-        state,
-        results.filter((r) => r.ok).map((r) => r.path),
-      ),
-    );
   }
   return results;
 };

@@ -5,7 +5,6 @@ import type { EnvConfigType } from '@/services/environment';
 
 const state = vi.hoisted(() => ({
   notes: [] as BookNote[],
-  wordNotes: [] as { id: string }[],
   removed: [] as string[],
   save: vi.fn(),
   removeShared: vi.fn(),
@@ -23,7 +22,7 @@ vi.mock('@/store/bookDataStore', () => ({
   },
 }));
 vi.mock('@/store/settingsStore', () => ({
-  useSettingsStore: { getState: () => ({ settings: { wordNotes: state.wordNotes } }) },
+  useSettingsStore: { getState: () => ({ settings: {} }) },
 }));
 vi.mock('@/store/readerStore', () => ({
   useReaderStore: {
@@ -74,11 +73,14 @@ describe('deleting annotations', () => {
     expect(state.removed.filter((value) => value === 'cfi-a')).toHaveLength(2);
     expect(state.removed.filter((value) => value === 'foliate-note:cfi-a')).toHaveLength(2);
   });
-  it('removes the linked shared entry when deleting its source note', async () => {
+  it('unbinds the linked shared entry without deleting the global word note', async () => {
     const linked = { ...local, wordNoteId: 'shared' };
     state.notes = [highlight, linked];
     await deleteBooknote(env, 'book-view', linked);
-    expect(state.removeShared).toHaveBeenCalledWith(env, 'shared');
+    const deleted = state.notes.find((n) => n.id === linked.id)!;
+    expect(deleted.deletedAt).toBeTruthy();
+    expect(deleted.wordNoteId).toBeUndefined();
+    expect(state.removeShared).not.toHaveBeenCalled();
   });
   it('keeps a highlight that is still used by another note at the same selection', async () => {
     state.notes.push({ ...local, id: 'second-note', note: 'another note' });
@@ -87,12 +89,12 @@ describe('deleting annotations', () => {
     expect(state.removed).not.toContain('cfi-a');
     expect(state.removed).not.toContain('foliate-note:cfi-a');
   });
-  it('does not change notes or visual marks when removing the shared entry fails', async () => {
+  it('does not touch the global word note even if removing it would fail', async () => {
     const linked = { ...local, wordNoteId: 'shared' };
     state.notes = [highlight, linked];
     state.removeShared.mockRejectedValue(new Error('Disk full'));
-    await expect(deleteBooknote(env, 'book-view', linked)).rejects.toThrow('Disk full');
-    expect(state.notes.every((n) => !n.deletedAt)).toBe(true);
-    expect(state.removed).toEqual([]);
+    await expect(deleteBooknote(env, 'book-view', linked)).resolves.toBeUndefined();
+    expect(state.removeShared).not.toHaveBeenCalled();
+    expect(state.notes.find((n) => n.id === linked.id)!.wordNoteId).toBeUndefined();
   });
 });

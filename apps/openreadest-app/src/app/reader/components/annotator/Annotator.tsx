@@ -12,6 +12,7 @@ import { getLocale, getOSPlatform, makeSafeFilename, uniqueId } from '@/utils/mi
 import { useThemeStore } from '@/store/themeStore';
 import { useBookDataStore } from '@/store/bookDataStore';
 import { useSettingsStore } from '@/store/settingsStore';
+import { useWordNotesStore } from '@/store/wordNotesStore';
 import { useReaderStore } from '@/store/readerStore';
 import { useNotebookStore } from '@/store/notebookStore';
 import { useTranslation } from '@/hooks/useTranslation';
@@ -47,6 +48,7 @@ const Annotator: React.FC<{ bookKey: string }> = ({ bookKey }) => {
   const _ = useTranslation();
   const { envConfig, appService } = useEnv();
   const { settings } = useSettingsStore();
+  const wordNotes = useWordNotesStore((s) => s.wordNotes);
   const { isDarkMode } = useThemeStore();
   const { getConfig, saveConfig, getBookData, updateBooknotes } = useBookDataStore();
   const { getProgress, getView, getViewsById, getViewSettings } = useReaderStore();
@@ -68,7 +70,7 @@ const Annotator: React.FC<{ bookKey: string }> = ({ bookKey }) => {
   const [selection, setSelection] = useState<TextSelection | null>(null);
   const [showAnnotPopup, setShowAnnotPopup] = useState(false);
   const [wordNoteId, setWordNoteId] = useState<string | null>(null);
-  const activeWordNote = getWordNoteById(settings.wordNotes ?? [], wordNoteId);
+  const activeWordNote = getWordNoteById(wordNotes, wordNoteId);
   const [showWiktionaryPopup, setShowWiktionaryPopup] = useState(false);
   const [showWikipediaPopup, setShowWikipediaPopup] = useState(false);
   const [showTranslatorPopup, setShowTranslatorPopup] = useState(false);
@@ -399,7 +401,7 @@ const Annotator: React.FC<{ bookKey: string }> = ({ bookKey }) => {
 
   useFoliateEvents(view, { onLoad, onDrawAnnotation, onShowAnnotation });
 
-  useWordNotes(view, settings.wordNotes, (note, range, index) => {
+  useWordNotes(view, wordNotes, (note, range, index) => {
     setSelection({ key: bookKey, text: range.toString(), range, index });
     setWordNoteId(note.id);
     setShowAnnotPopup(false);
@@ -563,8 +565,8 @@ const Annotator: React.FC<{ bookKey: string }> = ({ bookKey }) => {
         booknote.type === 'annotation' && !booknote.deletedAt && booknote.cfi === selection.cfi,
     );
     const notes = annotations.filter((item) => item.note && item.note.trim().length > 0);
-    setAnnotationNotes(notes.map((note) => resolveWordNote(note, settings.wordNotes)));
-  }, [selection?.cfi, showAnnotationNotes, config.booknotes, settings.wordNotes]);
+    setAnnotationNotes(notes.map((note) => resolveWordNote(note, wordNotes)));
+  }, [selection?.cfi, showAnnotationNotes, config.booknotes, wordNotes]);
 
   const handleShowAnnotPopup = () => {
     if (!appService?.isMobile) {

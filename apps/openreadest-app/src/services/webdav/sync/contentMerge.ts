@@ -185,7 +185,13 @@ const mergeBookConfig = (local: unknown, remote: unknown): JsonRecord | null => 
     }
   }
 
-  merged['booknotes'] = mergeRecordMaps(localNotes, remoteNotes, ['updatedAt', 'deletedAt']);
+  if ('booknotes' in local || 'booknotes' in remote) {
+    merged['booknotes'] = mergeRecordMaps(localNotes, remoteNotes, ['updatedAt', 'deletedAt']);
+  } else {
+    // Do not invent an empty booknotes key: that would make an unchanged
+    // config look different from disk on every sync and trigger a rewrite.
+    delete merged['booknotes'];
+  }
   return merged;
 };
 

@@ -100,6 +100,27 @@ describe('word notes', () => {
     ]);
   });
 
+  it('requires Latin boundaries for mixed CJK/Latin entries', () => {
+    const shared = { ...note, word: 'c语言' };
+    const book = doc('<p>abc语言 C语言 c语言</p>');
+    expect(findWordNoteRanges(book, [shared]).map(({ range }) => range.toString())).toEqual([
+      'C语言',
+      'c语言',
+    ]);
+  });
+
+  it('prefers the longest overlapping entry', () => {
+    const shared = [
+      { ...note, id: 'short', word: '小麦' },
+      { ...note, id: 'long', word: '小麦色' },
+    ];
+    const book = doc('<p>小麦色 小麦</p>');
+    expect(findWordNoteRanges(book, shared).map(({ range }) => range.toString())).toEqual([
+      '小麦色',
+      '小麦',
+    ]);
+  });
+
   it('normalizes halfwidth kana while preserving the original DOM range', () => {
     const shared = { ...note, word: 'カタカナ' };
     expect(

@@ -12,6 +12,7 @@ import type { WebDavProfile } from '@/services/webdav/models';
 const server = vi.hoisted(() => ({
   files: new Map<string, { text: string; etag: string }>(),
   revision: 0,
+  failGet: false,
 }));
 
 vi.mock('@/services/webdav/client/WebDavClient', () => ({
@@ -30,6 +31,9 @@ vi.mock('@/services/webdav/client/WebDavClient', () => ({
       };
     }
     async get(path: string) {
+      if (server.failGet && path.endsWith('/config.json')) {
+        return { ok: false, status: 500, headers: new Headers(), error: 'server error' };
+      }
       const file = server.files.get(path);
       return {
         ok: !!file,
@@ -81,9 +85,11 @@ const device = (config?: Record<string, unknown>) => {
   } as unknown as AppService;
   return {
     read: () => JSON.parse(files.get(`Books/${configPath}`)!),
+    readRaw: () => files.get(`Books/${configPath}`),
     readState: () => JSON.parse(files.get(`Settings/${getLocalSyncStatePath()}`)!),
     write: (value: Record<string, unknown>) =>
       files.set(`Books/${configPath}`, JSON.stringify(value)),
+    writeRaw: (text: string) => files.set(`Books/${configPath}`, text),
     sync: (books = [book]) =>
       syncWebDavSelection(app, profile, {
         books,
@@ -92,6 +98,24 @@ const device = (config?: Record<string, unknown>) => {
         includeLibrary: false,
         includeStatistics: false,
       }),
+    syncWith: (
+      options: Record<string, unknown> = {},
+      callbacks?: Parameters<typeof syncWebDavSelection>[3],
+      books = [book],
+    ) =>
+      syncWebDavSelection(
+        app,
+        profile,
+        {
+          books,
+          includeBookFiles: false,
+          includeCovers: false,
+          includeLibrary: false,
+          includeStatistics: false,
+          ...options,
+        },
+        callbacks,
+      ),
   };
 };
 
@@ -104,6 +128,7 @@ const position = (location: string, time: number) => ({
 beforeEach(() => {
   server.files.clear();
   server.revision = 0;
+  server.failGet = false;
   let time = 1000;
   vi.spyOn(Date, 'now').mockImplementation(() => ++time);
 });
@@ -196,5 +221,59 @@ describe('WebDAV progress across devices', () => {
     expect(phone.readState().entries[`Books/${configPath}`]).toEqual(baseline);
     await phone.sync();
     expect(phone.read().location).toBe('chapter-3');
+  });
+
+  it('upload-only never downloads a newer remote config', async () => {
+    const pc = device(position('chapter-1', 10));
+    server.files.set(remoteConfigPath, {
+      text: JSON.stringify(position('chapter-3', 30)),
+      etag: '1',
+    });
+    expect(await pc.syncWith({ direction: 'upload' })).toEqual({ conflicts: [], failures: [] });
+    expect(pc.read().location).toBe('chapter-1');
+    expect(JSON.parse(server.files.get(remoteConfigPath)!.text).location).toBe('chapter-1');
+  });
+
+  it('download-only never overwrites a newer remote config with the local copy', async () => {
+    const pc = device(position('chapter-1', 10));
+    server.files.set(remoteConfigPath, {
+      text: JSON.stringify(position('chapter-3', 30)),
+      etag: '1',
+    });
+    expect(await pc.syncWith({ direction: 'download' })).toEqual({
+      conflicts: [],
+      failures: [],
+    });
+    expect(pc.read().location).toBe('chapter-3');
+    expect(JSON.parse(server.files.get(remoteConfigPath)!.text).location).toBe('chapter-3');
+  });
+
+  it('falls back to a manual conflict when both sides changed and JSON is unmergeable', async () => {
+    const pc = device();
+    pc.writeRaw('{bad-json');
+    server.files.set(remoteConfigPath, { text: '{also-bad', etag: '1' });
+    const result = await pc.syncWith({ direction: 'both' });
+    expect(result.conflicts).toHaveLength(1);
+    expect(result.failures).toEqual([]);
+    expect(pc.readRaw()).toBe('{bad-json');
+    expect(server.files.get(remoteConfigPath)!.text).toBe('{also-bad');
+  });
+
+  it('reports one failure and completes progress when the merge GET fails', async () => {
+    const pc = device(position('chapter-1', 10));
+    server.files.set(remoteConfigPath, {
+      text: JSON.stringify(position('chapter-3', 30)),
+      etag: '1',
+    });
+    server.failGet = true;
+    const progress: Array<{ totalItems: number; completedItems: number }> = [];
+    const result = await pc.syncWith({ direction: 'both' }, {
+      onProgress: (value) => progress.push({ ...value }),
+    });
+    expect(result.conflicts).toEqual([]);
+    expect(result.failures).toHaveLength(1);
+    expect(pc.readRaw()).toBe(JSON.stringify(position('chapter-1', 10)));
+    expect(JSON.parse(server.files.get(remoteConfigPath)!.text).location).toBe('chapter-3');
+    expect(progress.at(-1)!.completedItems).toBe(progress.at(-1)!.totalItems);
   });
 });

@@ -125,7 +125,17 @@ export const syncWordNotesWithWebDav = async (
         error: '读取远端跨书词条失败（' + (res.error || res.status) + '）',
       };
     }
-    const localText = serialize(await store.read());
+    const local = await store.read();
+    // A user who never created a word note must not get an empty
+    // System/word-notes.json uploaded on the first sync.
+    if (
+      remoteText === null &&
+      (local.wordNotes ?? []).length === 0 &&
+      (local.wordNoteTombstones ?? []).length === 0
+    ) {
+      return { status: 'unchanged' };
+    }
+    const localText = serialize(local);
     if (localText === remoteText) return { status: 'unchanged' };
     if (remoteText !== null && !ifMatch) {
       // Servers without strong ETags cannot guarantee an atomic update. Re-read

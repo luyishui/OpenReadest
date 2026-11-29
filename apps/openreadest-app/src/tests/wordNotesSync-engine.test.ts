@@ -1,13 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { syncWebDavSelection } from '@/services/webdav/sync/engine';
 import { REMOTE_WORD_NOTES_PATH, WORD_NOTES_SYNC_KEY } from '@/services/webdav/sync/wordNotesSync';
-import { useSettingsStore } from '@/store/settingsStore';
+import { useWordNotesStore, WORD_NOTES_FILENAME } from '@/store/wordNotesStore';
 import type { AppService } from '@/types/system';
-import type { SystemSettings } from '@/types/settings';
 import type { WebDavProfile, WebDavSyncProgress } from '@/services/webdav/models';
 
 vi.mock('@/i18n/i18n', () => ({ default: { changeLanguage: vi.fn() } }));
-const server = vi.hoisted(() => ({ files: new Map<string, string>(), calls: [] as string[] }));
+
+const server = vi.hoisted(() => ({
+  files: new Map<string, string>(),
+  calls: [] as string[],
+}));
 vi.mock('@/services/webdav/client/WebDavClient', () => ({
   WebDavClient: class {
     async mkcol() {
@@ -31,29 +34,50 @@ vi.mock('@/services/webdav/client/WebDavClient', () => ({
   },
 }));
 
-const saveSettings = vi.fn();
+const localFiles = new Map<string, string>();
+let failWordNotesWrite = false;
+
 const appService = {
-  exists: async () => false,
+  exists: async (path: string, base: string) => localFiles.has(`${base}/${path}`),
+  readFile: async (path: string, base: string) => {
+    const key = `${base}/${path}`;
+    if (!localFiles.has(key)) throw new Error('not found');
+    return localFiles.get(key)!;
+  },
+  writeFile: async (path: string, base: string, content: string) => {
+    if (base === 'Settings' && path === WORD_NOTES_FILENAME && failWordNotesWrite) {
+      throw new Error('Disk full');
+    }
+    if (typeof content === 'string') localFiles.set(`${base}/${path}`, content);
+  },
   createDir: async () => {},
-  writeFile: async () => {},
-  saveSettings,
 } as unknown as AppService;
+
 const profile = { id: 'test', serverUrl: 'https://test.invalid' } as WebDavProfile;
 const options = { books: [], includeLibrary: false, includeStatistics: false };
 const autoSyncOptions = { ...options, includeWordNotes: true };
 const note = { id: 'a', word: 'read', note: 'meaning', createdAt: 1, updatedAt: 2 };
 
-beforeEach(() => {
+const resetWordNotes = () =>
+  useWordNotesStore.setState({
+    wordNotes: [],
+    wordNoteTombstones: [],
+    hydrated: false,
+    corrupt: false,
+  });
+
+beforeEach(async () => {
   server.files.clear();
   server.calls = [];
-  saveSettings.mockReset().mockResolvedValue(undefined);
-  useSettingsStore.setState({
-    settings: { wordNotes: [note], localBooksDir: 'local-only' } as SystemSettings,
-  });
+  localFiles.clear();
+  failWordNotesWrite = false;
+  await useWordNotesStore.getState().reload(appService).catch(() => {});
+  resetWordNotes();
 });
 
 describe('word notes in the WebDAV engine', () => {
   it('syncs when requested without selecting a source book, and reports progress', async () => {
+    useWordNotesStore.setState({ wordNotes: [note], wordNoteTombstones: [], hydrated: true });
     const progress: WebDavSyncProgress[] = [];
     expect(
       await syncWebDavSelection(appService, profile, autoSyncOptions, {
@@ -62,7 +86,7 @@ describe('word notes in the WebDAV engine', () => {
     ).toEqual({ conflicts: [], failures: [] });
     const snapshot = JSON.parse(server.files.get(REMOTE_WORD_NOTES_PATH)!);
     expect(snapshot.wordNotes).toEqual([note]);
-    expect(server.files.get(REMOTE_WORD_NOTES_PATH)).not.toContain('local-only');
+    expect(server.files.get(REMOTE_WORD_NOTES_PATH)).not.toContain('localBooksDir');
     expect(progress.at(-1)).toMatchObject({
       totalItems: 1,
       completedItems: 1,
@@ -70,16 +94,12 @@ describe('word notes in the WebDAV engine', () => {
       currentPath: WORD_NOTES_SYNC_KEY,
     });
 
-    useSettingsStore.setState({
-      settings: { wordNotes: [], localBooksDir: 'phone/books' } as unknown as SystemSettings,
-    });
+    resetWordNotes();
     expect(await syncWebDavSelection(appService, profile, autoSyncOptions)).toEqual({
       conflicts: [],
       failures: [],
     });
-    expect(useSettingsStore.getState().settings.wordNotes).toEqual([note]);
-    expect(useSettingsStore.getState().settings.localBooksDir).toBe('phone/books');
-    expect(saveSettings.mock.calls.at(-1)![0].wordNotes).toEqual([note]);
+    expect(useWordNotesStore.getState().wordNotes).toEqual([note]);
   });
 
   it.each([options, { ...autoSyncOptions, dryRun: true }])(
@@ -87,7 +107,7 @@ describe('word notes in the WebDAV engine', () => {
     async (syncOptions) => {
       await syncWebDavSelection(appService, profile, syncOptions);
       expect(server.calls.some((call) => call.endsWith(REMOTE_WORD_NOTES_PATH))).toBe(false);
-      expect(saveSettings).not.toHaveBeenCalled();
+      expect(localFiles.has(`Settings/${WORD_NOTES_FILENAME}`)).toBe(false);
     },
   );
 
@@ -98,16 +118,25 @@ describe('word notes in the WebDAV engine', () => {
     expect(server.calls.some((call) => call.endsWith(REMOTE_WORD_NOTES_PATH))).toBe(false);
   });
 
-  it('reports local import failure and retains memory and remote content for retry', async () => {
+  it('reports a local write failure and retains memory and remote content for retry', async () => {
+    useWordNotesStore.setState({ wordNotes: [note], wordNoteTombstones: [], hydrated: true });
     await syncWebDavSelection(appService, profile, autoSyncOptions);
     const text = server.files.get(REMOTE_WORD_NOTES_PATH);
-    useSettingsStore.setState({ settings: { wordNotes: [] } as unknown as SystemSettings });
-    saveSettings.mockRejectedValue(new Error('Disk full'));
+    resetWordNotes();
+    failWordNotesWrite = true;
     const result = await syncWebDavSelection(appService, profile, autoSyncOptions);
     expect(result.failures).toEqual([
       expect.objectContaining({ path: WORD_NOTES_SYNC_KEY, message: 'Disk full' }),
     ]);
-    expect(useSettingsStore.getState().settings.wordNotes).toEqual([]);
+    expect(useWordNotesStore.getState().wordNotes).toEqual([]);
     expect(server.files.get(REMOTE_WORD_NOTES_PATH)).toBe(text);
+  });
+
+  it('does not upload an empty word-notes file for a fresh install', async () => {
+    await syncWebDavSelection(appService, profile, autoSyncOptions);
+    expect(
+      server.calls.some((call) => call.startsWith('PUT ') && call.endsWith(REMOTE_WORD_NOTES_PATH)),
+    ).toBe(false);
+    expect(localFiles.has(`Settings/${WORD_NOTES_FILENAME}`)).toBe(false);
   });
 });

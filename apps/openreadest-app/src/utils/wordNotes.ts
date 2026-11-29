@@ -55,6 +55,7 @@ export const mergeWordNotesData = (...sources: WordNotesData[]): Required<WordNo
 
 const CJK_PATTERN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const CJK_CHARACTERS = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
+const LATIN_OR_DIGIT = /[\p{Script=Latin}\p{N}]/u;
 
 const WORD_PATTERN = /[\p{L}\p{N}\p{M}]+(?:['’\-‐‑][\p{L}\p{N}\p{M}]+)*/gu;
 
@@ -175,18 +176,34 @@ export const findWordNoteRanges = (doc: Document, notes: WordNote[]): WordNoteMa
         }
       }
       for (const note of cjkNotes) {
+        const startsWithLatin = LATIN_OR_DIGIT.test(note.word[0] ?? '');
+        const endsWithLatin = LATIN_OR_DIGIT.test(note.word[note.word.length - 1] ?? '');
         for (
           let at = normalized.indexOf(note.word);
           at >= 0;
           at = normalized.indexOf(note.word, at + 1)
         ) {
+          // "C语言" must not match inside "abc语言"; only a Latin/digit
+          // neighbour is a boundary violation, CJK adjacency is fine.
+          if (startsWithLatin && at > 0 && LATIN_OR_DIGIT.test(normalized[at - 1]!)) continue;
+          const after = normalized[at + note.word.length];
+          if (endsWithLatin && after !== undefined && LATIN_OR_DIGIT.test(after)) continue;
           candidates.push({ note, start: starts[at]!, end: ends[at + note.word.length - 1]! });
         }
       }
     }
-    candidates.sort((a, b) => a.start - b.start || b.end - a.end);
+    // Prefer the longest match when entries overlap ("小麦" vs "小麦色").
+    const accepted: typeof candidates = [];
+    for (const candidate of [...candidates].sort(
+      (a, b) => b.end - b.start - (a.end - a.start) || a.start - b.start,
+    )) {
+      if (accepted.every((entry) => candidate.end <= entry.start || candidate.start >= entry.end)) {
+        accepted.push(candidate);
+      }
+    }
+    accepted.sort((a, b) => a.start - b.start || b.end - a.end);
     let startNode = 0;
-    for (const { note, start, end } of candidates) {
+    for (const { note, start, end } of accepted) {
       while (startNode + 1 < nodes.length && offsets[startNode + 1]! <= start) startNode++;
       let endNode = startNode;
       while (endNode + 1 < nodes.length && offsets[endNode + 1]! < end) endNode++;
