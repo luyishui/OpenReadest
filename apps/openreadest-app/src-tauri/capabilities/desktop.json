@@ -3,5 +3,5 @@
   "identifier": "desktop-capability",
   "windows": ["main", "reader-*"],
   "platforms": ["linux", "macOS", "windows"],
-  "permissions": ["cli:default"]
+  "permissions": ["cli:default", "updater:default"]
 }

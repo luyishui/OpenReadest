@@ -641,14 +641,16 @@ export const CJK_FONTS_PATTENS = new RegExp(
 
 export const BOOK_IDS_SEPARATOR = '+';
 
-export const DOWNLOAD_READEST_URL = '';
+export const DOWNLOAD_READEST_URL = 'https://github.com/luyishui/OpenReadest/releases/latest';
 
 export const READEST_WEB_BASE_URL = '';
 export const READEST_NODE_BASE_URL = '';
 
-export const READEST_UPDATER_FILE = '';
+export const READEST_UPDATER_FILE =
+  'https://github.com/luyishui/OpenReadest/releases/latest/download/latest.json';
 
-export const READEST_CHANGELOG_FILE = '';
+export const READEST_CHANGELOG_FILE =
+  'https://raw.githubusercontent.com/luyishui/OpenReadest/main/apps/openreadest-app/release-notes.json';
 
 export const READEST_PUBLIC_STORAGE_BASE_URL = '';
 

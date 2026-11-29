@@ -141,6 +141,35 @@ const EXPLICIT_OVERRIDES: Record<string, Record<string, string>> = {
       'OpenReadest will use the selected Readest data after restart. Please restart the application to complete the switch.',
     'This will switch OpenReadest to the selected Readest data location. Make sure you selected the library you want to continue using.':
       'This will switch OpenReadest to the selected Readest data location. Make sure you selected the library you want to continue using.',
+    '正在检查更新…': 'Checking for updates…',
+    '当前已是最新版本': 'You are on the latest version',
+    '暂时没有发现可用的新版本。': 'No newer version is available right now.',
+    '网页版请前往 GitHub Releases 查看最新版本。':
+      'On the web, please check GitHub Releases for the latest version.',
+    '新版本 {{version}}': 'New version {{version}}',
+    '下载并安装': 'Download and install',
+    '正在下载…': 'Downloading…',
+    '正在下载… {{progress}}%': 'Downloading… {{progress}}%',
+    '下载完成后会自动安装，请保持应用开启。':
+      'The update will install automatically after download. Please keep the app open.',
+    '安装完成，重启应用': 'Update installed — restart to apply',
+    '新版本已经安装，重启后生效。':
+      'The new version has been installed and will take effect after restart.',
+    '立即重启': 'Restart now',
+    '稍后重启': 'Restart later',
+    '更新检查失败': 'Update check failed',
+    '请稍后重试。': 'Please try again later.',
+    '重试': 'Retry',
+    '打开 Release 页面': 'Open the release page',
+    '下载 APK': 'Download APK',
+    '重启失败，请手动关闭并重新打开应用。':
+      'Restart failed. Please close and reopen the app manually.',
+    '发现新版本 {{version}}，可在“检查更新”中安装。':
+      'Version {{version}} is available. Open “Check for Updates” to install it.',
+    '发现新版本 {{version}}，可在“检查更新”中下载。':
+      'Version {{version}} is available. Open “Check for Updates” to download it.',
+    '首次从旧版本升级时，如果覆盖安装失败，请先卸载旧版本再安装。':
+      'If installing over the old version fails, uninstall the old version first and then install this APK.',
   },
   'zh-CN': {
     License: '许可证',
@@ -270,6 +299,34 @@ const EXPLICIT_OVERRIDES: Record<string, Record<string, string>> = {
       'OpenReadest 将在重启后使用所选的 Readest 数据。请重新启动应用以完成切换。',
     'This will switch OpenReadest to the selected Readest data location. Make sure you selected the library you want to continue using.':
       '这将把 OpenReadest 切换到所选的 Readest 数据位置。请确认你选择的是准备继续使用的书库。',
+    '正在检查更新…': '正在检查更新…',
+    '当前已是最新版本': '当前已是最新版本',
+    '暂时没有发现可用的新版本。': '暂时没有发现可用的新版本。',
+    '网页版请前往 GitHub Releases 查看最新版本。':
+      '网页版请前往 GitHub Releases 查看最新版本。',
+    '新版本 {{version}}': '新版本 {{version}}',
+    '下载并安装': '下载并安装',
+    '正在下载…': '正在下载…',
+    '正在下载… {{progress}}%': '正在下载… {{progress}}%',
+    '下载完成后会自动安装，请保持应用开启。':
+      '下载完成后会自动安装，请保持应用开启。',
+    '安装完成，重启应用': '安装完成，重启应用',
+    '新版本已经安装，重启后生效。': '新版本已经安装，重启后生效。',
+    '立即重启': '立即重启',
+    '稍后重启': '稍后重启',
+    '更新检查失败': '更新检查失败',
+    '请稍后重试。': '请稍后重试。',
+    '重试': '重试',
+    '打开 Release 页面': '打开 Release 页面',
+    '下载 APK': '下载 APK',
+    '重启失败，请手动关闭并重新打开应用。':
+      '重启失败，请手动关闭并重新打开应用。',
+    '发现新版本 {{version}}，可在“检查更新”中安装。':
+      '发现新版本 {{version}}，可在“检查更新”中安装。',
+    '发现新版本 {{version}}，可在“检查更新”中下载。':
+      '发现新版本 {{version}}，可在“检查更新”中下载。',
+    '首次从旧版本升级时，如果覆盖安装失败，请先卸载旧版本再安装。':
+      '首次从旧版本升级时，如果覆盖安装失败，请先卸载旧版本再安装。',
   },
   'zh-TW': {
     License: '授權條款',
@@ -399,6 +456,34 @@ const EXPLICIT_OVERRIDES: Record<string, Record<string, string>> = {
       'OpenReadest 將在重新啟動後使用所選的 Readest 資料。請重新啟動應用程式以完成切換。',
     'This will switch OpenReadest to the selected Readest data location. Make sure you selected the library you want to continue using.':
       '這將把 OpenReadest 切換到所選的 Readest 資料位置。請確認你選擇的是準備繼續使用的書庫。',
+    '正在检查更新…': '正在檢查更新…',
+    '当前已是最新版本': '目前已是最新版本',
+    '暂时没有发现可用的新版本。': '暫時沒有發現可用的新版本。',
+    '网页版请前往 GitHub Releases 查看最新版本。':
+      '網頁版請前往 GitHub Releases 查看最新版本。',
+    '新版本 {{version}}': '新版本 {{version}}',
+    '下载并安装': '下載並安裝',
+    '正在下载…': '正在下載…',
+    '正在下载… {{progress}}%': '正在下載… {{progress}}%',
+    '下载完成后会自动安装，请保持应用开启。':
+      '下載完成後會自動安裝，請保持應用程式開啟。',
+    '安装完成，重启应用': '安裝完成，重新啟動應用程式',
+    '新版本已经安装，重启后生效。': '新版本已經安裝，重新啟動後生效。',
+    '立即重启': '立即重新啟動',
+    '稍后重启': '稍後重新啟動',
+    '更新检查失败': '更新檢查失敗',
+    '请稍后重试。': '請稍後再試。',
+    '重试': '重試',
+    '打开 Release 页面': '開啟 Release 頁面',
+    '下载 APK': '下載 APK',
+    '重启失败，请手动关闭并重新打开应用。':
+      '重新啟動失敗，請手動關閉並重新開啟應用程式。',
+    '发现新版本 {{version}}，可在“检查更新”中安装。':
+      '發現新版本 {{version}}，可在「檢查更新」中安裝。',
+    '发现新版本 {{version}}，可在“检查更新”中下载。':
+      '發現新版本 {{version}}，可在「檢查更新」中下載。',
+    '首次从旧版本升级时，如果覆盖安装失败，请先卸载旧版本再安装。':
+      '首次從舊版本升級時，如果覆蓋安裝失敗，請先解除安裝舊版本再安裝。',
   },
 };
 

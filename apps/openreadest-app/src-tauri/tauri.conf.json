@@ -165,6 +165,12 @@
       "desktop": {
         "schemes": ["openreadest"]
       }
+    },
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDc5RkNEMUU4Q0Y0QzJDRgpSV1RQd3ZTTUhzMmZCMDdMSHU5S1V1ZVF4VGt0ajdXWHFkbGxVWEFuRG5YR1ZCUThGOUowQ2pQego=",
+      "endpoints": [
+        "https://github.com/luyishui/OpenReadest/releases/latest/download/latest.json"
+      ]
     }
   }
 }

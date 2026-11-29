@@ -87,13 +87,18 @@ jobs:
         working-directory: apps/openreadest-app
         env:
           NODE_OPTIONS: --max-old-space-size=8192
-        run: pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.updater.conf.json
 
       - name: upload Windows installer artifact
         uses: actions/upload-artifact@v4
         with:
           name: OpenReadest-windows-x64-setup
-          path: target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+          path: |
+            target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            target/x86_64-pc-windows-msvc/release/bundle/nsis/*.nsis.zip
+            target/x86_64-pc-windows-msvc/release/bundle/nsis/*.nsis.zip.sig
           if-no-files-found: error
 
       - name: attach Windows installer to release
@@ -101,7 +106,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.release.outputs.version }}
         shell: bash
-        run: gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+        run: gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe target/x86_64-pc-windows-msvc/release/bundle/nsis/*.nsis.zip target/x86_64-pc-windows-msvc/release/bundle/nsis/*.nsis.zip.sig
 
   build-linux:
     needs: release
@@ -152,7 +157,9 @@ jobs:
         working-directory: apps/openreadest-app
         env:
           NODE_OPTIONS: --max-old-space-size=8192
-        run: pnpm tauri build --bundles appimage,deb
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: pnpm tauri build --bundles appimage,deb --config src-tauri/tauri.updater.conf.json
 
       - name: upload Linux packages artifact
         uses: actions/upload-artifact@v4
@@ -160,6 +167,8 @@ jobs:
           name: OpenReadest-linux-x64
           path: |
             target/release/bundle/appimage/*.AppImage
+            target/release/bundle/appimage/*.AppImage.tar.gz
+            target/release/bundle/appimage/*.AppImage.tar.gz.sig
             target/release/bundle/deb/*.deb
           if-no-files-found: error
 
@@ -167,7 +176,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.release.outputs.version }}
-        run: gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber target/release/bundle/appimage/*.AppImage target/release/bundle/deb/*.deb
+        run: gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber target/release/bundle/appimage/*.AppImage target/release/bundle/appimage/*.AppImage.tar.gz target/release/bundle/appimage/*.AppImage.tar.gz.sig target/release/bundle/deb/*.deb
 
   build-android:
     needs: release
@@ -230,19 +239,21 @@ jobs:
 
       - name: init Android project and signing config
         working-directory: apps/openreadest-app
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
           export NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
           rm -rf src-tauri/gen/android
           pnpm tauri android init
 
-          pushd src-tauri/gen/android
           KEYSTORE="$RUNNER_TEMP/openreadest.keystore"
-          keytool -genkeypair -v -keystore "$KEYSTORE" \
-            -storepass openreadest123 -keypass openreadest123 \
-            -alias openreadest -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=OpenReadest, OU=OpenReadest, O=OpenReadest, C=CN"
-          echo "keyAlias=openreadest" > keystore.properties
-          echo "password=openreadest123" >> keystore.properties
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
+
+          pushd src-tauri/gen/android
+          echo "keyAlias=$ANDROID_KEY_ALIAS" > keystore.properties
+          echo "password=$ANDROID_KEYSTORE_PASSWORD" >> keystore.properties
           echo "storeFile=$KEYSTORE" >> keystore.properties
           popd
 
@@ -258,13 +269,17 @@ jobs:
         working-directory: apps/openreadest-app
         env:
           VERSION: ${{ needs.release.outputs.version }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           APK_DIR=src-tauri/gen/android/app/build/outputs/apk/universal/release
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
           "$APKSIGNER" sign \
             --ks "$RUNNER_TEMP/openreadest.keystore" \
-            --ks-pass pass:openreadest123 \
-            --key-pass pass:openreadest123 \
+            --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --key-pass "pass:$ANDROID_KEY_PASSWORD" \
             --out "$APK_DIR/OpenReadest_${VERSION}_universal.apk" \
             "$APK_DIR/app-universal-release-unsigned.apk"
           ls -la "$APK_DIR"
@@ -282,3 +297,62 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.release.outputs.version }}
         run: gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber src-tauri/gen/android/app/build/outputs/apk/universal/release/OpenReadest_*_universal.apk
+
+  publish-updater:
+    needs: [release, build-windows, build-linux, build-android]
+    if: needs.release.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: updater-assets
+          pattern: OpenReadest-*
+          merge-multiple: true
+
+      - name: build and upload latest.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          WIN_ZIP=$(find updater-assets -name '*.nsis.zip' -print -quit)
+          WIN_SIG=$(find updater-assets -name '*.nsis.zip.sig' -print -quit)
+          LINUX_TGZ=$(find updater-assets -name '*.AppImage.tar.gz' -print -quit)
+          LINUX_SIG=$(find updater-assets -name '*.AppImage.tar.gz.sig' -print -quit)
+
+          if [ -z "$WIN_ZIP" ] || [ -z "$WIN_SIG" ] || [ -z "$LINUX_TGZ" ] || [ -z "$LINUX_SIG" ]; then
+            echo "Missing updater artifacts"
+            find updater-assets -maxdepth 5 -type f | sort
+            exit 1
+          fi
+
+          WIN_ZIP_NAME=$(basename "$WIN_ZIP")
+          LINUX_TGZ_NAME=$(basename "$LINUX_TGZ")
+          WIN_SIG_VALUE=$(cat "$WIN_SIG")
+          LINUX_SIG_VALUE=$(cat "$LINUX_SIG")
+          NOTES=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
+          PUB_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+          jq -n \
+            --arg version "$VERSION" \
+            --arg notes "$NOTES" \
+            --arg pub_date "$PUB_DATE" \
+            --arg win_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${WIN_ZIP_NAME}" \
+            --arg win_sig "$WIN_SIG_VALUE" \
+            --arg linux_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${LINUX_TGZ_NAME}" \
+            --arg linux_sig "$LINUX_SIG_VALUE" \
+            --arg android_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/OpenReadest_${VERSION}_universal.apk" \
+            '{
+              version: $version,
+              notes: $notes,
+              pub_date: $pub_date,
+              platforms: {
+                "windows-x86_64": { signature: $win_sig, url: $win_url },
+                "linux-x86_64": { signature: $linux_sig, url: $linux_url },
+                "android-universal": { signature: "", url: $android_url }
+              }
+            }' > latest.json
+
+          cat latest.json
+          gh release upload "v$VERSION" latest.json --repo "$GITHUB_REPOSITORY" --clobber

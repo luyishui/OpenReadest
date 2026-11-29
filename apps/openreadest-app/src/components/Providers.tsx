@@ -16,12 +16,15 @@ import { useSafeAreaInsets } from '@/hooks/useSafeAreaInsets';
 import { useDefaultIconSize } from '@/hooks/useResponsiveSize';
 import { useBackgroundTexture } from '@/hooks/useBackgroundTexture';
 import { useEinkMode } from '@/hooks/useEinkMode';
+import { useTranslation } from '@/hooks/useTranslation';
+import { checkForAppUpdates } from '@/helpers/updater';
 import { cacheSystemUILanguage } from '@/utils/lang';
 import { getLocale } from '@/utils/misc';
 import { getDirFromUILanguage } from '@/utils/rtl';
 import WebDavAutoSyncRunner from '@/app/library/components/WebDavAutoSyncRunner';
 
 const Providers = ({ children }: { children: React.ReactNode }) => {
+  const _ = useTranslation();
   const { envConfig, appService } = useEnv();
   const { applyUILanguage } = useSettingsStore();
   const { applyBackgroundTexture } = useBackgroundTexture();
@@ -80,6 +83,13 @@ const Providers = ({ children }: { children: React.ReactNode }) => {
     window.addEventListener('focus', onFocus);
     return () => window.removeEventListener('focus', onFocus);
   }, [appService]);
+
+  useEffect(() => {
+    if (!isTauriAppPlatform()) return;
+    // Give the library/reader time to render before a best-effort network check.
+    const timer = setTimeout(() => void checkForAppUpdates(_, true), 3000);
+    return () => clearTimeout(timer);
+  }, [_]);
 
   // Make sure appService is available in all children components
   if (!appService) return;
