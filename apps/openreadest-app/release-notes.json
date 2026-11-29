@@ -9,7 +9,8 @@
         "跨设备同步：合并阅读进度与跨书词条，改进 WebDAV 冲突处理和同步稳定性。",
         "书源与移动端：优化在线书源搜索结果、详情页布局、书源管理表单和移动端操作。",
         "阅读统计：新增周对齐阅读热力图，并统一统计面板滚动条样式。",
-        "发布流程：CI 现在会发布 Windows exe、Linux AppImage/deb、Android APK、签名文件和 latest.json。"
+        "多架构安装包：Windows 提供 x64、x86、arm64 三种安装包；Android 提供 universal、arm64、armv7、x86、x86_64 五种 APK。",
+        "发布流程：CI 现在会发布 Windows x64/x86/arm64 安装包、Linux AppImage/deb、Android 五种 APK、签名文件和 latest.json。"
       ]
     },
     "0.9.98": {

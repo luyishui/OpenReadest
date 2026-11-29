@@ -78,6 +78,16 @@ jobs:
   build-windows:
     needs: release
     if: needs.release.outputs.should_build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            arch: x64
+          - target: i686-pc-windows-msvc
+            arch: x86
+          - target: aarch64-pc-windows-msvc
+            arch: arm64
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
@@ -99,12 +109,12 @@ jobs:
       - name: install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: .
-          key: windows-x86_64-cargo
+          key: windows-${{ matrix.target }}-cargo
 
       - name: install dependencies
         run: pnpm install
@@ -124,15 +134,15 @@ jobs:
           NODE_OPTIONS: --max-old-space-size=8192
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.updater.conf.json
+        run: pnpm tauri build --target ${{ matrix.target }} --bundles nsis --config src-tauri/tauri.updater.conf.json
 
       - name: upload Windows installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: OpenReadest-windows-x64-setup
+          name: OpenReadest-windows-${{ matrix.arch }}-setup
           path: |
-            target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
-            target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe.sig
+            target/${{ matrix.target }}/release/bundle/nsis/*.exe
+            target/${{ matrix.target }}/release/bundle/nsis/*.exe.sig
           if-no-files-found: error
 
       - name: attach Windows installer to release
@@ -140,7 +150,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.release.outputs.version }}
         shell: bash
-        run: gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe.sig
+        run: gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber target/${{ matrix.target }}/release/bundle/nsis/*.exe target/${{ matrix.target }}/release/bundle/nsis/*.exe.sig
 
   build-linux:
     needs: release
@@ -298,8 +308,17 @@ jobs:
         run: |
           export NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
           pnpm tauri android build --apk
+          cp src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk "$RUNNER_TEMP/app-universal-release-unsigned.apk"
 
-      - name: sign universal APK
+      - name: build split APKs
+        working-directory: apps/openreadest-app
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+        run: |
+          export NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          pnpm tauri android build --apk --split-per-abi
+
+      - name: sign Android APKs
         working-directory: apps/openreadest-app
         env:
           VERSION: ${{ needs.release.outputs.version }}
@@ -307,22 +326,39 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          APK_DIR=src-tauri/gen/android/app/build/outputs/apk/universal/release
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          "$APKSIGNER" sign \
-            --ks "$RUNNER_TEMP/openreadest.keystore" \
-            --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
-            --ks-key-alias "$ANDROID_KEY_ALIAS" \
-            --key-pass "pass:$ANDROID_KEY_PASSWORD" \
-            --out "$APK_DIR/OpenReadest_${VERSION}_universal.apk" \
-            "$APK_DIR/app-universal-release-unsigned.apk"
-          ls -la "$APK_DIR"
+          APK_ROOT=src-tauri/gen/android/app/build/outputs/apk
+          OUT_DIR=dist/android
+          mkdir -p "$OUT_DIR"
+
+          sign_one() {
+            local src="$1"
+            local out="$2"
+            if [ ! -f "$src" ]; then
+              echo "Missing APK: $src"
+              find "$APK_ROOT" -name '*-release-unsigned.apk' -print
+              exit 1
+            fi
+            "$APKSIGNER" sign \
+              --ks "$RUNNER_TEMP/openreadest.keystore" \
+              --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --key-pass "pass:$ANDROID_KEY_PASSWORD" \
+              --out "$out" "$src"
+          }
+
+          sign_one "$RUNNER_TEMP/app-universal-release-unsigned.apk" "$OUT_DIR/OpenReadest_${VERSION}_android_universal.apk"
+          sign_one "$APK_ROOT/arm64-v8a/release/app-arm64-v8a-release-unsigned.apk" "$OUT_DIR/OpenReadest_${VERSION}_android_arm64.apk"
+          sign_one "$APK_ROOT/armeabi-v7a/release/app-armeabi-v7a-release-unsigned.apk" "$OUT_DIR/OpenReadest_${VERSION}_android_armv7.apk"
+          sign_one "$APK_ROOT/x86/release/app-x86-release-unsigned.apk" "$OUT_DIR/OpenReadest_${VERSION}_android_x86.apk"
+          sign_one "$APK_ROOT/x86_64/release/app-x86_64-release-unsigned.apk" "$OUT_DIR/OpenReadest_${VERSION}_android_x86_64.apk"
+          ls -lh "$OUT_DIR"
 
       - name: upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: OpenReadest-android-apk
-          path: apps/openreadest-app/src-tauri/gen/android/app/build/outputs/apk/universal/release/OpenReadest_*_universal.apk
+          path: apps/openreadest-app/dist/android/*.apk
           if-no-files-found: error
 
       - name: attach Android APK to release
@@ -330,7 +366,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.release.outputs.version }}
-        run: gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber src-tauri/gen/android/app/build/outputs/apk/universal/release/OpenReadest_*_universal.apk
+        run: gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber dist/android/*.apk
 
   publish-updater:
     needs: [release, build-windows, build-linux, build-android]
@@ -340,7 +376,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: updater-assets
-          pattern: OpenReadest-*
+          pattern: OpenReadest-windows-*
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: updater-assets
+          pattern: OpenReadest-linux-*
           merge-multiple: true
 
       - name: build and upload latest.json
@@ -350,20 +392,28 @@ jobs:
         run: |
           set -euo pipefail
 
-          WIN_EXE=$(find updater-assets -name '*.exe' -print -quit)
-          WIN_SIG=$(find updater-assets -name '*.exe.sig' -print -quit)
+          WIN_X64_EXE=$(find updater-assets/target/x86_64-pc-windows-msvc -name '*.exe' -print -quit)
+          WIN_X64_SIG=$(find updater-assets/target/x86_64-pc-windows-msvc -name '*.exe.sig' -print -quit)
+          WIN_X86_EXE=$(find updater-assets/target/i686-pc-windows-msvc -name '*.exe' -print -quit)
+          WIN_X86_SIG=$(find updater-assets/target/i686-pc-windows-msvc -name '*.exe.sig' -print -quit)
+          WIN_ARM64_EXE=$(find updater-assets/target/aarch64-pc-windows-msvc -name '*.exe' -print -quit)
+          WIN_ARM64_SIG=$(find updater-assets/target/aarch64-pc-windows-msvc -name '*.exe.sig' -print -quit)
           LINUX_APPIMAGE=$(find updater-assets -name '*.AppImage' -print -quit)
           LINUX_SIG=$(find updater-assets -name '*.AppImage.sig' -print -quit)
 
-          if [ -z "$WIN_EXE" ] || [ -z "$WIN_SIG" ] || [ -z "$LINUX_APPIMAGE" ] || [ -z "$LINUX_SIG" ]; then
+          if [ -z "$WIN_X64_EXE" ] || [ -z "$WIN_X64_SIG" ] || [ -z "$WIN_X86_EXE" ] || [ -z "$WIN_X86_SIG" ] || [ -z "$WIN_ARM64_EXE" ] || [ -z "$WIN_ARM64_SIG" ] || [ -z "$LINUX_APPIMAGE" ] || [ -z "$LINUX_SIG" ]; then
             echo "Missing updater artifacts"
-            find updater-assets -maxdepth 5 -type f | sort
+            find updater-assets -maxdepth 6 -type f | sort
             exit 1
           fi
 
-          WIN_EXE_NAME=$(basename "$WIN_EXE")
+          WIN_X64_NAME=$(basename "$WIN_X64_EXE")
+          WIN_X86_NAME=$(basename "$WIN_X86_EXE")
+          WIN_ARM64_NAME=$(basename "$WIN_ARM64_EXE")
           LINUX_APPIMAGE_NAME=$(basename "$LINUX_APPIMAGE")
-          WIN_SIG_VALUE=$(cat "$WIN_SIG")
+          WIN_X64_SIG_VALUE=$(cat "$WIN_X64_SIG")
+          WIN_X86_SIG_VALUE=$(cat "$WIN_X86_SIG")
+          WIN_ARM64_SIG_VALUE=$(cat "$WIN_ARM64_SIG")
           LINUX_SIG_VALUE=$(cat "$LINUX_SIG")
           NOTES=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
           PUB_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -372,17 +422,23 @@ jobs:
             --arg version "$VERSION" \
             --arg notes "$NOTES" \
             --arg pub_date "$PUB_DATE" \
-            --arg win_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${WIN_EXE_NAME}" \
-            --arg win_sig "$WIN_SIG_VALUE" \
+            --arg win_x64_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${WIN_X64_NAME}" \
+            --arg win_x64_sig "$WIN_X64_SIG_VALUE" \
+            --arg win_x86_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${WIN_X86_NAME}" \
+            --arg win_x86_sig "$WIN_X86_SIG_VALUE" \
+            --arg win_arm64_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${WIN_ARM64_NAME}" \
+            --arg win_arm64_sig "$WIN_ARM64_SIG_VALUE" \
             --arg linux_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${LINUX_APPIMAGE_NAME}" \
             --arg linux_sig "$LINUX_SIG_VALUE" \
-            --arg android_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/OpenReadest_${VERSION}_universal.apk" \
+            --arg android_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/OpenReadest_${VERSION}_android_universal.apk" \
             '{
               version: $version,
               notes: $notes,
               pub_date: $pub_date,
               platforms: {
-                "windows-x86_64": { signature: $win_sig, url: $win_url },
+                "windows-x86_64": { signature: $win_x64_sig, url: $win_x64_url },
+                "windows-i686": { signature: $win_x86_sig, url: $win_x86_url },
+                "windows-aarch64": { signature: $win_arm64_sig, url: $win_arm64_url },
                 "linux-x86_64": { signature: $linux_sig, url: $linux_url },
                 "android-universal": { signature: "", url: $android_url }
               }
