@@ -348,8 +348,8 @@ jobs:
           }
 
           sign_one "$RUNNER_TEMP/app-universal-release-unsigned.apk" "$OUT_DIR/OpenReadest_${VERSION}_android_universal.apk"
-          sign_one "$APK_ROOT/arm64-v8a/release/app-arm64-v8a-release-unsigned.apk" "$OUT_DIR/OpenReadest_${VERSION}_android_arm64.apk"
-          sign_one "$APK_ROOT/armeabi-v7a/release/app-armeabi-v7a-release-unsigned.apk" "$OUT_DIR/OpenReadest_${VERSION}_android_armv7.apk"
+          sign_one "$APK_ROOT/arm64/release/app-arm64-release-unsigned.apk" "$OUT_DIR/OpenReadest_${VERSION}_android_arm64.apk"
+          sign_one "$APK_ROOT/arm/release/app-arm-release-unsigned.apk" "$OUT_DIR/OpenReadest_${VERSION}_android_armv7.apk"
           sign_one "$APK_ROOT/x86/release/app-x86-release-unsigned.apk" "$OUT_DIR/OpenReadest_${VERSION}_android_x86.apk"
           sign_one "$APK_ROOT/x86_64/release/app-x86_64-release-unsigned.apk" "$OUT_DIR/OpenReadest_${VERSION}_android_x86_64.apk"
           ls -lh "$OUT_DIR"
