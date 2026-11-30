@@ -291,6 +291,8 @@ jobs:
           export NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
           rm -rf src-tauri/gen/android
           pnpm tauri android init
+          # android init writes the default Tauri launcher icons, so restore ours.
+          pnpm sync-android-icons
 
           KEYSTORE="$RUNNER_TEMP/openreadest.keystore"
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
