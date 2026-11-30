@@ -394,12 +394,12 @@ jobs:
         run: |
           set -euo pipefail
 
-          WIN_X64_EXE=$(find updater-assets -path '*x86_64-pc-windows-msvc*' -name '*.exe' -print -quit)
-          WIN_X64_SIG=$(find updater-assets -path '*x86_64-pc-windows-msvc*' -name '*.exe.sig' -print -quit)
-          WIN_X86_EXE=$(find updater-assets -path '*i686-pc-windows-msvc*' -name '*.exe' -print -quit)
-          WIN_X86_SIG=$(find updater-assets -path '*i686-pc-windows-msvc*' -name '*.exe.sig' -print -quit)
-          WIN_ARM64_EXE=$(find updater-assets -path '*aarch64-pc-windows-msvc*' -name '*.exe' -print -quit)
-          WIN_ARM64_SIG=$(find updater-assets -path '*aarch64-pc-windows-msvc*' -name '*.exe.sig' -print -quit)
+          WIN_X64_EXE=$(find updater-assets -name '*_x64-setup.exe' -print -quit)
+          WIN_X64_SIG=$(find updater-assets -name '*_x64-setup.exe.sig' -print -quit)
+          WIN_X86_EXE=$(find updater-assets -name '*_x86-setup.exe' -print -quit)
+          WIN_X86_SIG=$(find updater-assets -name '*_x86-setup.exe.sig' -print -quit)
+          WIN_ARM64_EXE=$(find updater-assets -name '*_arm64-setup.exe' -print -quit)
+          WIN_ARM64_SIG=$(find updater-assets -name '*_arm64-setup.exe.sig' -print -quit)
           LINUX_APPIMAGE=$(find updater-assets -name '*.AppImage' -print -quit)
           LINUX_SIG=$(find updater-assets -name '*.AppImage.sig' -print -quit)
 
