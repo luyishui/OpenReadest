@@ -1,6 +1,6 @@
 {
   "name": "@openreadest/app",
-  "version": "0.9.104",
+  "version": "0.9.105",
   "private": true,
   "scripts": {
     "dev": "dotenv -e .env.tauri -- next dev",
@@ -36,6 +36,7 @@
     "build-win-x86": "dotenv -e ../../.security_keys/.env.tauri.local -- tauri build --target i686-pc-windows-msvc --bundles nsis",
     "build-win-arm64": "dotenv -e ../../.security_keys/.env.tauri.local -- tauri build --target aarch64-pc-windows-msvc --bundles nsis",
     "sync-android-icons": "node scripts/sync-android-icons.mjs",
+    "sync-ios-icons": "node scripts/sync-ios-icons.mjs",
     "tunnel-web": "powershell -ExecutionPolicy Bypass -File scripts/start-web-tunnel.ps1",
     "build-android-apk": "pnpm sync-android-icons && tauri android build --apk true",
     "build-android-apk-split": "pnpm sync-android-icons && tauri android build --apk true --split-per-abi",

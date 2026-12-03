@@ -1,5 +1,15 @@
 {
   "releases": {
+    "0.9.105": {
+      "date": "2026-12-03",
+      "notes": [
+        "iOS：新增 arm64 未签名 IPA，可通过 SideStore/AltStore 或 Sideloadly 安装。",
+        "iOS：应用图标使用 OpenReadest 自定义图标，不再使用 Tauri 默认图标。",
+        "iOS：最低支持 iOS 15，并保留 EPUB、PDF 等文件关联。",
+        "说明：iOS 不允许像 APK 一样直接下载安装；未签名 IPA 需要用户自行重签。",
+        "Windows、Linux、Android 与 0.9.104 功能一致，仅同步版本号。"
+      ]
+    },
     "0.9.104": {
       "date": "2026-11-30",
       "notes": [

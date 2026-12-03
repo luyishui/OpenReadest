@@ -370,6 +370,157 @@ jobs:
           VERSION: ${{ needs.release.outputs.version }}
         run: gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber dist/android/*.apk
 
+  build-ios:
+    needs: release
+    if: needs.release.outputs.should_build == 'true'
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.14.0
+
+      - name: setup node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: install Rust stable with iOS target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+          key: ios-cargo
+
+      - name: install xcodegen
+        run: brew install xcodegen
+
+      - name: show Xcode version
+        run: xcodebuild -version
+
+      - name: install dependencies
+        run: pnpm install
+
+      - name: copy vendored assets
+        run: pnpm --filter @openreadest/app setup-vendors
+
+      - name: prepare env
+        run: |
+          echo "NEXT_PUBLIC_APP_PLATFORM=tauri" >> .env.local
+          cp .env.local apps/openreadest-app/.env.local
+
+      - name: init iOS project and restore app icons
+        working-directory: apps/openreadest-app
+        run: |
+          pnpm tauri ios init --ci
+          pnpm sync-ios-icons
+
+      - name: build unsigned iOS IPA
+        working-directory: apps/openreadest-app
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+        run: |
+          set -euo pipefail
+          pnpm tauri ios build --target aarch64 --no-sign --ci
+
+          IPA=$(find src-tauri/gen/apple/build -name '*.ipa' -type f -print -quit)
+          if [ -z "$IPA" ]; then
+            echo "IPA not found under src-tauri/gen/apple/build"
+            find src-tauri/gen/apple/build -maxdepth 4 -type f | sort
+            exit 1
+          fi
+
+          mkdir -p dist/ios
+          IPA_NAME="OpenReadest_${VERSION}_ios_arm64_unsigned.ipa"
+          cp "$IPA" "dist/ios/$IPA_NAME"
+
+          rm -rf "$RUNNER_TEMP/ios-ipa-check"
+          mkdir -p "$RUNNER_TEMP/ios-ipa-check"
+          unzip -q "dist/ios/$IPA_NAME" -d "$RUNNER_TEMP/ios-ipa-check"
+          APP_DIR=$(find "$RUNNER_TEMP/ios-ipa-check/Payload" -maxdepth 1 -name '*.app' -type d -print -quit)
+          if [ -z "$APP_DIR" ]; then
+            echo "Payload/*.app not found in IPA"
+            find "$RUNNER_TEMP/ios-ipa-check" -maxdepth 3 -type f | sort
+            exit 1
+          fi
+
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_DIR/Info.plist")
+          IPA_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_DIR/Info.plist")
+          echo "bundle=$BUNDLE_ID version=$IPA_VERSION"
+          test "$BUNDLE_ID" = "com.openreadest.app"
+          test "$IPA_VERSION" = "$VERSION"
+
+          if [ ! -f "$APP_DIR/Assets.car" ]; then
+            echo "Assets.car is missing from the iOS app"
+            exit 1
+          fi
+          xcrun assetutil --info "$APP_DIR/Assets.car" > "$RUNNER_TEMP/ios-assets.json"
+          if ! grep -qi 'AppIcon' "$RUNNER_TEMP/ios-assets.json"; then
+            echo "AppIcon is missing from Assets.car"
+            head -80 "$RUNNER_TEMP/ios-assets.json"
+            exit 1
+          fi
+
+          node - <<'NODE'
+          const fs = require('fs');
+          const version = process.env.VERSION;
+          const repo = process.env.GITHUB_REPOSITORY;
+          const ipa = `dist/ios/OpenReadest_${version}_ios_arm64_unsigned.ipa`;
+          const source = {
+            name: 'OpenReadest',
+            identifier: 'com.openreadest.app.source',
+            apps: [
+              {
+                name: 'OpenReadest',
+                bundleIdentifier: 'com.openreadest.app',
+                developerName: 'OpenReadest',
+                subtitle: 'Open-source e-book reader',
+                localizedDescription: 'Open-source e-book reader with WebDAV sync.',
+                iconURL: `https://raw.githubusercontent.com/${repo}/main/apps/openreadest-app/src-tauri/icons/ios/AppIcon-512@2x.png`,
+                versions: [
+                  {
+                    version,
+                    date: new Date().toISOString().slice(0, 10),
+                    downloadURL: `https://github.com/${repo}/releases/download/v${version}/OpenReadest_${version}_ios_arm64_unsigned.ipa`,
+                    size: fs.statSync(ipa).size,
+                    minOSVersion: '15.0',
+                  },
+                ],
+              },
+            ],
+          };
+          fs.writeFileSync(
+            'dist/ios/altstore-source.json',
+            JSON.stringify(source, null, 2) + '\n',
+          );
+          NODE
+
+          ls -lh dist/ios
+
+      - name: upload iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenReadest-ios-ipa
+          path: apps/openreadest-app/dist/ios/*
+          if-no-files-found: error
+
+      - name: attach iOS IPA to release
+        working-directory: apps/openreadest-app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "v$VERSION" --repo "$GITHUB_REPOSITORY" --clobber dist/ios/*.ipa dist/ios/altstore-source.json
+
   publish-updater:
     needs: [release, build-windows, build-linux, build-android]
     if: needs.release.outputs.should_build == 'true'
