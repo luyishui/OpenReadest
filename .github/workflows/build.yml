@@ -155,8 +155,18 @@ jobs:
   build-linux:
     needs: release
     if: needs.release.outputs.should_build == 'true'
-    runs-on: ubuntu-22.04
-    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x64
+            rust_target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            arch: arm64
+            rust_target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v6
         with:
@@ -175,11 +185,13 @@ jobs:
 
       - name: install Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: .
-          key: linux-x86_64-cargo
+          key: linux-${{ matrix.arch }}-cargo
 
       - name: install system dependencies
         run: |
@@ -208,7 +220,7 @@ jobs:
       - name: upload Linux packages artifact
         uses: actions/upload-artifact@v4
         with:
-          name: OpenReadest-linux-x64
+          name: OpenReadest-linux-${{ matrix.arch }}
           path: |
             target/release/bundle/appimage/*.AppImage
             target/release/bundle/appimage/*.AppImage.sig
@@ -551,10 +563,12 @@ jobs:
           WIN_X86_SIG=$(find updater-assets -name '*_x86-setup.exe.sig' -print -quit)
           WIN_ARM64_EXE=$(find updater-assets -name '*_arm64-setup.exe' -print -quit)
           WIN_ARM64_SIG=$(find updater-assets -name '*_arm64-setup.exe.sig' -print -quit)
-          LINUX_APPIMAGE=$(find updater-assets -name '*.AppImage' -print -quit)
-          LINUX_SIG=$(find updater-assets -name '*.AppImage.sig' -print -quit)
+          LINUX_X64_APPIMAGE=$(find updater-assets \( -name '*amd64.AppImage' -o -name '*x86_64.AppImage' \) -print -quit)
+          LINUX_X64_SIG=$(find updater-assets \( -name '*amd64.AppImage.sig' -o -name '*x86_64.AppImage.sig' \) -print -quit)
+          LINUX_ARM64_APPIMAGE=$(find updater-assets \( -name '*arm64.AppImage' -o -name '*aarch64.AppImage' \) -print -quit)
+          LINUX_ARM64_SIG=$(find updater-assets \( -name '*arm64.AppImage.sig' -o -name '*aarch64.AppImage.sig' \) -print -quit)
 
-          if [ -z "$WIN_X64_EXE" ] || [ -z "$WIN_X64_SIG" ] || [ -z "$WIN_X86_EXE" ] || [ -z "$WIN_X86_SIG" ] || [ -z "$WIN_ARM64_EXE" ] || [ -z "$WIN_ARM64_SIG" ] || [ -z "$LINUX_APPIMAGE" ] || [ -z "$LINUX_SIG" ]; then
+          if [ -z "$WIN_X64_EXE" ] || [ -z "$WIN_X64_SIG" ] || [ -z "$WIN_X86_EXE" ] || [ -z "$WIN_X86_SIG" ] || [ -z "$WIN_ARM64_EXE" ] || [ -z "$WIN_ARM64_SIG" ] || [ -z "$LINUX_X64_APPIMAGE" ] || [ -z "$LINUX_X64_SIG" ] || [ -z "$LINUX_ARM64_APPIMAGE" ] || [ -z "$LINUX_ARM64_SIG" ]; then
             echo "Missing updater artifacts"
             find updater-assets -maxdepth 6 -type f | sort
             exit 1
@@ -563,11 +577,13 @@ jobs:
           WIN_X64_NAME=$(basename "$WIN_X64_EXE")
           WIN_X86_NAME=$(basename "$WIN_X86_EXE")
           WIN_ARM64_NAME=$(basename "$WIN_ARM64_EXE")
-          LINUX_APPIMAGE_NAME=$(basename "$LINUX_APPIMAGE")
+          LINUX_X64_APPIMAGE_NAME=$(basename "$LINUX_X64_APPIMAGE")
+          LINUX_ARM64_APPIMAGE_NAME=$(basename "$LINUX_ARM64_APPIMAGE")
           WIN_X64_SIG_VALUE=$(cat "$WIN_X64_SIG")
           WIN_X86_SIG_VALUE=$(cat "$WIN_X86_SIG")
           WIN_ARM64_SIG_VALUE=$(cat "$WIN_ARM64_SIG")
-          LINUX_SIG_VALUE=$(cat "$LINUX_SIG")
+          LINUX_X64_SIG_VALUE=$(cat "$LINUX_X64_SIG")
+          LINUX_ARM64_SIG_VALUE=$(cat "$LINUX_ARM64_SIG")
           NOTES=$(gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
           PUB_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
@@ -581,9 +597,15 @@ jobs:
             --arg win_x86_sig "$WIN_X86_SIG_VALUE" \
             --arg win_arm64_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${WIN_ARM64_NAME}" \
             --arg win_arm64_sig "$WIN_ARM64_SIG_VALUE" \
-            --arg linux_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${LINUX_APPIMAGE_NAME}" \
-            --arg linux_sig "$LINUX_SIG_VALUE" \
+            --arg linux_x64_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${LINUX_X64_APPIMAGE_NAME}" \
+            --arg linux_x64_sig "$LINUX_X64_SIG_VALUE" \
+            --arg linux_arm64_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/${LINUX_ARM64_APPIMAGE_NAME}" \
+            --arg linux_arm64_sig "$LINUX_ARM64_SIG_VALUE" \
             --arg android_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/OpenReadest_${VERSION}_android_universal.apk" \
+            --arg android_arm64_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/OpenReadest_${VERSION}_android_arm64.apk" \
+            --arg android_armv7_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/OpenReadest_${VERSION}_android_armv7.apk" \
+            --arg android_x86_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/OpenReadest_${VERSION}_android_x86.apk" \
+            --arg android_x86_64_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/OpenReadest_${VERSION}_android_x86_64.apk" \
             '{
               version: $version,
               notes: $notes,
@@ -592,8 +614,13 @@ jobs:
                 "windows-x86_64": { signature: $win_x64_sig, url: $win_x64_url },
                 "windows-i686": { signature: $win_x86_sig, url: $win_x86_url },
                 "windows-aarch64": { signature: $win_arm64_sig, url: $win_arm64_url },
-                "linux-x86_64": { signature: $linux_sig, url: $linux_url },
-                "android-universal": { signature: "", url: $android_url }
+                "linux-x86_64": { signature: $linux_x64_sig, url: $linux_x64_url },
+                "linux-aarch64": { signature: $linux_arm64_sig, url: $linux_arm64_url },
+                "android-universal": { signature: "", url: $android_url },
+                "android-arm64": { signature: "", url: $android_arm64_url },
+                "android-armv7": { signature: "", url: $android_armv7_url },
+                "android-x86": { signature: "", url: $android_x86_url },
+                "android-x86_64": { signature: "", url: $android_x86_64_url }
               }
             }' > latest.json
 

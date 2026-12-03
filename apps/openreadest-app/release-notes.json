@@ -1,5 +1,15 @@
 {
   "releases": {
+    "0.9.106": {
+      "date": "2026-12-03",
+      "notes": [
+        "Linux：新增 arm64 AppImage 与 deb，覆盖 ARM64 桌面和服务器。",
+        "更新器：latest.json 现在明确列出 Windows x64/x86/arm64、Linux x64/arm64、Android universal/arm64/armv7/x86/x86_64。",
+        "Android：更新时优先下载对应 ABI 的 APK，不再默认拉取 162 MB 的 universal 包。",
+        "iOS：继续提供 arm64 未签名 IPA，可通过 SideStore/AltStore 或 Sideloadly 安装；图标使用 OpenReadest 自定义图标。",
+        "说明：iOS 未签名 IPA 不能直接点击安装，需要自行重签。"
+      ]
+    },
     "0.9.105": {
       "date": "2026-12-03",
       "notes": [
