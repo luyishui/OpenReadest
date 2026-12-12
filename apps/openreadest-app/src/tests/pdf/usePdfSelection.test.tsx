@@ -189,6 +189,48 @@ describe('usePdfSelection capture and cross-page extension', () => {
     expect(result.current.selection?.segments).toHaveLength(2);
   });
 
+  it('keeps the anchor tail when the forward target page has no caret range', () => {
+    const first = createPdfDoc('Hello');
+    const second = createPdfDoc('World');
+    setView([
+      { index: 0, doc: first },
+      { index: 1, doc: second },
+    ]);
+    installCaret(second, 0);
+    const { result } = renderHook(() => usePdfSelection('book'));
+
+    act(() => {
+      result.current.captureSelection({ index: 0, doc: first, range: createRange(first, 2, 3) });
+    });
+    act(() => {
+      result.current.extendSelection({ index: 1, doc: second, point: { x: 0, y: 0 } });
+    });
+
+    expect(result.current.selection?.text).toBe('llo');
+    expect(result.current.selection?.segments).toHaveLength(1);
+  });
+
+  it('keeps the anchor head when the backward target page has no caret range', () => {
+    const first = createPdfDoc('Hello');
+    const second = createPdfDoc('World');
+    setView([
+      { index: 0, doc: first },
+      { index: 1, doc: second },
+    ]);
+    installCaret(first, 5);
+    const { result } = renderHook(() => usePdfSelection('book'));
+
+    act(() => {
+      result.current.captureSelection({ index: 1, doc: second, range: createRange(second, 2, 4) });
+    });
+    act(() => {
+      result.current.extendSelection({ index: 0, doc: first, point: { x: 100, y: 0 } });
+    });
+
+    expect(result.current.selection?.text).toBe('Worl');
+    expect(result.current.selection?.segments).toHaveLength(1);
+  });
+
   it('includes skipped loaded pages in a forward cross-page selection', () => {
     const first = createPdfDoc('A');
     const second = createPdfDoc('B');

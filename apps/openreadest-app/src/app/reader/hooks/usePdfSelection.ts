@@ -234,7 +234,14 @@ export const usePdfSelection = (bookKey: string) => {
         if (end > start) segment = buildPageSegment(index, doc, start, end);
       }
 
-      if (!segment) return current;
+      const hasSegmentChanges =
+        segments.length !== current.segments.length ||
+        segments.some((item, indexInList) => item !== current.segments[indexInList]);
+      if (!segment) {
+        // The target page may be empty or the caret may sit at its very start;
+        // still commit any anchor/middle-page changes made above.
+        return hasSegmentChanges ? commitSelection(mergePdfSelectionSegments(segments)) : current;
+      }
       return commitSelection(mergePdfSelectionSegments(replacePdfSelectionPage(segments, segment)));
     },
     [buildPageSegment, buildSegment, captureSelection, commitSelection, getLoadedContents],
