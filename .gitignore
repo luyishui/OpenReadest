@@ -58,6 +58,7 @@ result*
 /plan/
 /tmp/
 /.playwright-mcp/
+/.scratch/
 .gradle/
 
 # local design exports and screenshots

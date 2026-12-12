@@ -29,9 +29,9 @@ WORKDIR /app
 
 RUN pnpm install
 
-RUN pnpm --filter @readest/readest-app setup-pdfjs
+RUN pnpm --filter @openreadest/app setup-pdfjs
 
-WORKDIR /app/apps/readest-app
+WORKDIR /app/apps/openreadest-app
 
 RUN pnpm build-web
 
