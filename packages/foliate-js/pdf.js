@@ -120,7 +120,11 @@ const setupPanningEvents = (doc) => {
         if (isPanning && scrollParent) {
             e.preventDefault()
 
-            const dx = e.screenX - startX
+            // The fixed-layout controller sets this class when the user locks
+            // horizontal panning on a zoomed PDF; keep the gesture vertical.
+            const horizontalLocked = doc.documentElement.classList
+                .contains('horizontal-scroll-locked')
+            const dx = horizontalLocked ? 0 : e.screenX - startX
             const dy = e.screenY - startY
 
             if (scrollParent === window) {
@@ -385,8 +389,8 @@ const render = async (page, doc, zoom, pageColors) => {
     return { textLayerRebuilt }
 }
 
-const renderPage = async (page, getImageBlob) => {
-    const viewport = page.getViewport({ scale: 1 })
+const renderPage = async (page, getImageBlob, scale = 1) => {
+    const viewport = page.getViewport({ scale })
     if (getImageBlob) {
         const canvas = document.createElement('canvas')
         canvas.height = viewport.height
@@ -665,6 +669,16 @@ export const makePDF = async file => {
     }
     book.getTOCFragment = doc => doc.documentElement
     book.getCover = async () => renderPage(await pdf.getPage(1), true)
+    // Small raster for the directory thumbnail rail. `index` is 0-based like
+    // book.sections; the caller supplies the target pixel budget so a 100-page
+    // PDF never allocates full-size bitmaps just for the sidebar.
+    book.getPageThumbnail = async (index, maxSize = 160) => {
+        const page = await getPage(index)
+        const { width, height } = page.getViewport({ scale: 1 })
+        const size = Math.max(1, maxSize)
+        const scale = Math.min(1, size / Math.max(width, height))
+        return renderPage(page, true, scale)
+    }
     book.destroy = () => {
         // Clean up all cached canvases and revoke blob URLs
         for (const [, entry] of cache) {

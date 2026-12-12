@@ -1,15 +1,49 @@
 import { create } from 'zustand';
 
+export const DEFAULT_SPLIT_RATIO = 0.5;
+export const MIN_SPLIT_RATIO = 0.2;
+export const MAX_SPLIT_RATIO = 0.8;
+
+/**
+ * Keep a two-page parallel split usable: neither pane may become narrower than
+ * 20% of the viewport. Values outside the range (or non-finite values from a
+ * pointer gesture) fall back to the safe bounds/default.
+ */
+export const clampSplitRatio = (ratio: number): number => {
+  if (!Number.isFinite(ratio)) return DEFAULT_SPLIT_RATIO;
+  const clamped = Math.min(MAX_SPLIT_RATIO, Math.max(MIN_SPLIT_RATIO, ratio));
+  return Math.round(clamped * 1000) / 1000;
+};
+
+/**
+ * Stable key for a parallel group. A group can be identified by its member
+ * book keys in any order; the key is independent of viewport, so callers that
+ * want per-viewport ratios can append their own viewport suffix.
+ */
+export const getParallelGroupKey = (bookKeys: readonly string[]): string =>
+  Array.from(new Set(bookKeys.filter((key) => key.trim() !== '')))
+    .sort()
+    .join('|');
+
 interface ParallelViewState {
   parallelViews: Set<string>[];
+  /** Split ratios keyed by book key, group key or caller-defined viewport key. */
+  splitRatios: Record<string, number>;
   setParallel: (bookKeys: string[]) => void;
   unsetParallel: (bookKeys: string[]) => void;
   areParallels: (bookKey1: string, bookKey2: string) => boolean;
   getParallels: (bookKey: string) => Set<string> | null;
+  getSplitRatio: (key: string) => number;
+  setSplitRatio: (key: string, ratio: number) => number;
+  resetSplitRatio: (key: string) => void;
+  getGroupSplitRatio: (bookKeys: string[]) => number;
+  setGroupSplitRatio: (bookKeys: string[], ratio: number) => number;
+  resetGroupSplitRatio: (bookKeys: string[]) => void;
 }
 
 export const useParallelViewStore = create<ParallelViewState>((set, get) => ({
   parallelViews: [],
+  splitRatios: {},
 
   setParallel: (bookKeys: string[]) => {
     set((state) => {
@@ -76,5 +110,38 @@ export const useParallelViewStore = create<ParallelViewState>((set, get) => ({
   getParallels(bookKey) {
     const { parallelViews } = get();
     return parallelViews.find((group) => group.has(bookKey)) || null;
+  },
+
+  getSplitRatio(key) {
+    return get().splitRatios[key] ?? DEFAULT_SPLIT_RATIO;
+  },
+
+  setSplitRatio(key, ratio) {
+    const next = clampSplitRatio(ratio);
+    set((state) => ({
+      splitRatios: { ...state.splitRatios, [key]: next },
+    }));
+    return next;
+  },
+
+  resetSplitRatio(key) {
+    set((state) => {
+      if (!(key in state.splitRatios)) return state;
+      const next = { ...state.splitRatios };
+      delete next[key];
+      return { splitRatios: next };
+    });
+  },
+
+  getGroupSplitRatio(bookKeys) {
+    return get().getSplitRatio(getParallelGroupKey(bookKeys));
+  },
+
+  setGroupSplitRatio(bookKeys, ratio) {
+    return get().setSplitRatio(getParallelGroupKey(bookKeys), ratio);
+  },
+
+  resetGroupSplitRatio(bookKeys) {
+    get().resetSplitRatio(getParallelGroupKey(bookKeys));
   },
 }));

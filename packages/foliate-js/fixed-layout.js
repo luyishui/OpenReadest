@@ -201,6 +201,7 @@ export class FixedLayout extends HTMLElement {
     #scaleFactor = 1.0
     #totalScaleFactor = 1.0
     #scrollLocked = false
+    #horizontalScrollLocked = false
     #isOverflowX = false
     #isOverflowY = false
     #preloadCache = new Map()
@@ -1196,6 +1197,28 @@ export class FixedLayout extends HTMLElement {
     set scrollLocked(value) {
         this.#scrollLocked = value
     }
+    get horizontalScrollLocked() {
+        return this.#horizontalScrollLocked
+    }
+    /**
+     * Keep a zoomed PDF from drifting sideways while the reader scrolls down.
+     * In scroll mode the host's horizontal overflow is hidden and native touch
+     * panning is restricted to the vertical axis; programmatic/paginated pans
+     * also drop their horizontal component.
+     */
+    set horizontalScrollLocked(value) {
+        const locked = !!value
+        if (this.#horizontalScrollLocked === locked) return
+        this.#horizontalScrollLocked = locked
+        this.style.overflowX = locked ? 'hidden' : ''
+        this.style.touchAction = locked ? 'pan-y' : ''
+        // PDF's inner panning handler lives in the page iframe; give it the
+        // same policy for pages that are already loaded. Newly loaded pages can
+        // be refreshed by re-applying the property from the controller.
+        for (const content of this.getContents()) {
+            content.doc?.documentElement?.classList.toggle('horizontal-scroll-locked', locked)
+        }
+    }
     get isOverflowX() {
         return this.#isOverflowX
     }
@@ -1472,8 +1495,9 @@ export class FixedLayout extends HTMLElement {
         this.#scrollCurrentIndex = prevIndex
     }
     async pan(dx, dy) {
+        const panX = this.#horizontalScrollLocked ? 0 : dx
         if (this.#scrollMode) {
-            this.scrollBy({ top: dy, left: dx, behavior: 'auto' })
+            this.scrollBy({ top: dy, left: panX, behavior: 'auto' })
             return
         }
         if (this.#scrollLocked) return
@@ -1484,7 +1508,7 @@ export class FixedLayout extends HTMLElement {
             if (!iframe || !element) return
 
             const scrollableContainer = element.parentNode.host
-            scrollableContainer.scrollLeft += dx
+            scrollableContainer.scrollLeft += panX
             scrollableContainer.scrollTop += dy
         }
 

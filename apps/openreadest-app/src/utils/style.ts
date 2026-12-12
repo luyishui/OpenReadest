@@ -16,6 +16,11 @@ import {
 } from '@/styles/themes';
 import { createFontCSS, CustomFont } from '@/styles/fonts';
 import { getOSPlatform } from './misc';
+import {
+  applyPdfDarkInvert,
+  getPdfDarkInvertFilter,
+  PDF_DARK_INVERT_CLASS,
+} from '@/app/reader/components/pdf/pdfDarkInvert';
 
 const getFontStyles = (
   serif: string,
@@ -946,9 +951,20 @@ export const applyFixedlayoutStyles = (
       ${isDarkMode && invertImgColorInDark ? 'filter: invert(100%);' : ''}
       ${overrideColor ? `mix-blend-mode: ${isDarkMode ? darkMixBlendMode : 'multiply'};` : ''}
     }
+    .${PDF_DARK_INVERT_CLASS} #canvas canvas,
+    .${PDF_DARK_INVERT_CLASS} canvas {
+      filter: var(--pdf-dark-invert-filter) !important;
+      mix-blend-mode: normal !important;
+    }
     img.singlePage {
       position: relative;
     }
   `;
   document.head.appendChild(style);
+
+  const isPdf = !!document.querySelector('.textLayer');
+  applyPdfDarkInvert(
+    document,
+    isPdf ? getPdfDarkInvertFilter(isDarkMode, invertImgColorInDark) : null,
+  );
 };
