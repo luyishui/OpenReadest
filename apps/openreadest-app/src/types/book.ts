@@ -12,7 +12,10 @@ export type BookFormat =
   | 'FB2'
   | 'FBZ'
   | 'TXT'
-  | 'MD';
+  | 'MD'
+  // Wave 2 预留：文档直读格式，导入器接入前不会出现在导入白名单中。
+  | 'DOCX'
+  | 'HTML';
 export type BookNoteType = 'bookmark' | 'annotation' | 'excerpt';
 export type HighlightStyle = 'highlight' | 'underline' | 'squiggly';
 export type HighlightColor = 'red' | 'yellow' | 'green' | 'blue' | 'violet';
@@ -50,6 +53,9 @@ export interface Book {
   lastUpdated?: number; // deprecated in favor of updatedAt
   progress?: [number, number]; // Add progress field: [current, total], 1-based page number
   primaryLanguage?: string;
+
+  /** 固定版式文档总页数（PDF 等）；流式格式缺省。 */
+  pageCount?: number;
 
   metadata?: BookMetadata;
 }
@@ -98,9 +104,22 @@ export interface BookNote {
   color?: HighlightColor;
   note: string;
 
+  /** PDF 批注页码（1-based）；EPUB 等流式格式缺省。 */
+  pageNumber?: number;
+  /** PDF 选区矩形（归一化到页面宽高的 0–1）；流式格式缺省。 */
+  pdfRects?: PdfHighlightRect[];
+
   createdAt: number;
   updatedAt: number;
   deletedAt?: number | null;
+}
+
+/** PDF 选区矩形；坐标为页面宽高的归一化比例，避免缩放后失效。 */
+export interface PdfHighlightRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 export interface BooknoteGroup {

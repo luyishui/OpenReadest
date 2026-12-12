@@ -13,7 +13,14 @@ import {
   ViewConfig,
   ViewSettings,
 } from '@/types/book';
-import { KOSyncSettings, ReadSettings, SystemSettings } from '@/types/settings';
+import {
+  KOSyncSettings,
+  ReadSettings,
+  SystemSettings,
+  ByokTtsSettings,
+  ReadingUxSettings,
+  SyncSettings,
+} from '@/types/settings';
 import { UserStorageQuota, UserDailyTranslationQuota } from '@/types/quota';
 import { getDefaultMaxBlockSize, getDefaultMaxInlineSize } from '@/utils/config';
 import { stubTranslation as _ } from '@/utils/misc';
@@ -56,6 +63,40 @@ export const DEFAULT_KOSYNC_SETTINGS = {
   enabled: false,
 } as KOSyncSettings;
 
+/** 多云同步默认值：不预置后端，旧 settings.json 缺省即为空列表。 */
+export const DEFAULT_SYNC_SETTINGS: SyncSettings = {
+  profiles: [],
+  activeProfileId: null,
+  assetSync: {
+    syncFonts: false,
+    syncDictionaries: false,
+    syncBookshelfGroups: false,
+  },
+};
+
+/** 阅读体验默认值：全部关闭，避免升级后改变既有阅读行为。 */
+export const DEFAULT_READING_UX_SETTINGS: ReadingUxSettings = {
+  readingRulerEnabled: false,
+  readingRulerHeightPx: 48,
+  autoScrollEnabled: false,
+  autoScrollSpeed: 30,
+  pageAnimation: 'none',
+  webtoonMode: false,
+  ambientSound: 'none',
+  ambientSoundVolume: 0.4,
+};
+
+/** BYOK TTS 默认值：未配置即关闭，不发起任何语音服务请求。 */
+export const DEFAULT_BYOK_TTS_SETTINGS: ByokTtsSettings = {
+  enabled: false,
+  endpoint: '',
+  apiKey: '',
+  model: 'tts-1',
+  voice: 'alloy',
+  responseFormat: 'mp3',
+  cacheByChapter: false,
+};
+
 export const DEFAULT_SYSTEM_SETTINGS: Partial<SystemSettings> = {
   keepLogin: false,
   autoUpload: true,
@@ -80,6 +121,11 @@ export const DEFAULT_SYSTEM_SETTINGS: Partial<SystemSettings> = {
   libraryAutoColumns: true,
   libraryColumns: 6,
   customDictionaries: [],
+
+  analyticsOptIn: false,
+  sync: DEFAULT_SYNC_SETTINGS,
+  readingUx: DEFAULT_READING_UX_SETTINGS,
+  byokTts: DEFAULT_BYOK_TTS_SETTINGS,
 
   kosync: DEFAULT_KOSYNC_SETTINGS,
 

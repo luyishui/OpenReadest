@@ -103,6 +103,9 @@ const Providers = ({ children }: { children: React.ReactNode }) => {
     <AuthProvider>
       <IconContext.Provider value={{ size: `${iconSize}px` }}>
         <SyncProvider>
+          {/* Wave 1-2 插槽：全局弹窗/浮层通过 registerUiSlot('providers.global-overlays', ...)
+              注册；Wave 3 总装时在此渲染 <UiSlotOutlet id='providers.global-overlays' />。
+              P0.2 不接入任何业务组件。 */}
           <WebDavAutoSyncRunner />
           {children}
         </SyncProvider>

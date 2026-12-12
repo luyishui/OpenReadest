@@ -20,17 +20,15 @@ type AnnotationToolButton = {
 };
 
 function createAnnotationToolButtons<T extends AnnotationToolType>(
-  buttons: AnnotationToolType extends T
-    ? {
-        [K in T]: {
-          type: K;
-          label: string;
-          tooltip: string;
-          Icon: IconType;
-          quickAction?: boolean;
-        };
-      }[T][]
-    : never,
+  buttons: {
+    [K in T]: {
+      type: K;
+      label: string;
+      tooltip: string;
+      Icon: IconType;
+      quickAction?: boolean;
+    };
+  }[T][],
 ): AnnotationToolButton[] {
   return buttons;
 }
@@ -92,6 +90,10 @@ export const annotationToolButtons = createAnnotationToolButtons([
     Icon: IoIosBuild,
   },
 ]);
+
+// Wave 1-2 插槽：'quote-card' / 'global-highlight' 等新工具由对应功能包实现，
+// 通过 registerUiSlot('annotator.extra-tools', ...) 注册；Wave 3 总装时追加到此数组。
+// P0.2 仅预留类型，不提供按钮与业务逻辑。
 
 export const annotationToolQuickActions = annotationToolButtons.filter(
   (button) => button.quickAction,

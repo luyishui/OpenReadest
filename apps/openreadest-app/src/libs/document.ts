@@ -81,6 +81,8 @@ export const EXTS: Record<BookFormat, string> = {
   FBZ: 'fbz',
   TXT: 'txt',
   MD: 'md',
+  DOCX: 'docx',
+  HTML: 'html',
 };
 
 export const MIMETYPES: Record<BookFormat, string[]> = {
@@ -94,6 +96,8 @@ export const MIMETYPES: Record<BookFormat, string[]> = {
   FBZ: ['application/x-zip-compressed-fb2', 'application/zip'],
   TXT: ['text/plain'],
   MD: ['text/markdown', 'text/x-markdown'],
+  DOCX: ['application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+  HTML: ['text/html'],
 };
 
 export class DocumentLoader {

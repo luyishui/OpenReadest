@@ -253,6 +253,9 @@ const SettingsDialog: React.FC<{ bookKey: string }> = ({ bookKey }) => {
         </div>
       }
     >
+      {/* Wave 1-2 插槽：同步中心/账号/隐私等额外设置面板通过
+          registerUiSlot('settings.extra-panels', ...) 注册；Wave 3 总装时在此渲染
+          <UiSlotOutlet id='settings.extra-panels' />。P0.2 不接入任何业务组件。 */}
       <div role='group' aria-label={`${_(currentPanel?.label || '')} - ${_('Settings')}`}>
         {activePanel === 'Font' && (
           <FontPanel
