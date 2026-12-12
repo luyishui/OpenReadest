@@ -1,8 +1,10 @@
 import { FoliateView, getPrimaryContent } from '@/types/view';
 import { AppService } from '@/types/system';
 import { filterSSMLWithLang, parseSSMLMarks } from '@/utils/ssml';
+import { getSentences } from 'foliate-js/tts.js';
+import { textWalker } from 'foliate-js/text-walker.js';
 import { Overlayer } from 'foliate-js/overlayer.js';
-import { TTSGranularity, TTSHighlightOptions, TTSMark, TTSVoice } from './types';
+import { TTSGranularity, TTSHighlightOptions, TTSLyrics, TTSMark, TTSVoice } from './types';
 import { createRejectFilter } from '@/utils/node';
 import { WebSpeechClient } from './WebSpeechClient';
 import { NativeTTSClient } from './NativeTTSClient';
@@ -22,6 +24,12 @@ type TTSState =
 
 const HIGHLIGHT_KEY = 'tts-highlight';
 
+type TTSLyricEntry = {
+  text: string;
+  markName: string;
+  range: Range;
+};
+
 export class TTSController extends EventTarget {
   appService: AppService | null = null;
   view: FoliateView;
@@ -31,8 +39,35 @@ export class TTSController extends EventTarget {
   #nossmlCnt: number = 0;
   #currentSpeakAbortController: AbortController | null = null;
   #currentSpeakPromise: Promise<void> | null = null;
+  // Controller-owned TTS text instance. view.close() nulls view.tts, so the
+  // controller keeps its own handle to keep reading after the reader closes.
+  #tts: FoliateView['tts'] = null;
+  #ttsSectionIndex: number = -1;
+  #attached: boolean = true;
+  #lyricsCache: { doc: Document; sectionIndex: number; entries: TTSLyricEntry[] } | null = null;
+  #lastMarkRange: Range | null = null;
+  #currentSentenceIndex: number = -1;
+  #state: TTSState = 'stopped';
 
-  state: TTSState = 'stopped';
+  get state(): TTSState {
+    return this.#state;
+  }
+
+  // The state value is a transit signal; listeners must not infer session
+  // death from a transient 'stopped'. Dispatched asynchronously so listeners
+  // never run re-entrantly inside stop()/error().
+  set state(value: TTSState) {
+    if (this.#state === value) return;
+    this.#state = value;
+    queueMicrotask(() => {
+      this.dispatchEvent(new CustomEvent('tts-state-change', { detail: { state: value } }));
+    });
+  }
+
+  get isViewAttached(): boolean {
+    return this.#attached;
+  }
+
   ttsLang: string = '';
   ttsRate: number = 1.0;
   ttsClient: TTSClient;
@@ -94,18 +129,110 @@ export class TTSController extends EventTarget {
     this.ttsEdgeVoices = await this.ttsEdgeClient.getAllVoices();
   }
 
+  #getTts(): FoliateView['tts'] {
+    return this.view?.tts ?? this.#tts;
+  }
+
+  #getPrimaryContent() {
+    if (!this.#attached || !this.view?.renderer) return undefined;
+    return getPrimaryContent(this.view.renderer) as
+      | { doc: Document; index?: number; overlayer?: Overlayer }
+      | undefined;
+  }
+
+  #getNodeFilter() {
+    return createRejectFilter({
+      tags: ['rt'],
+      contents: [{ tag: 'a', content: /^[\[\(]?[\*\d]+[\)\]]?$/ }],
+    });
+  }
+
   #getHighlighter() {
     return (range: Range) => {
-      const { overlayer } = getPrimaryContent(this.view.renderer) as { overlayer: Overlayer };
+      const content = this.#getPrimaryContent();
+      if (!content?.doc || content.index !== this.#ttsSectionIndex) return;
+      const { doc, index, overlayer } = content;
       const { style, color } = this.options;
-      overlayer?.remove(HIGHLIGHT_KEY);
-      overlayer?.add(HIGHLIGHT_KEY, range, Overlayer[style], { color });
+      try {
+        // The active TTS document may have been created headlessly for a
+        // section transition; CFI round-trip anchors the highlight in the
+        // document the renderer is actually showing.
+        const cfi = this.view.getCFI(index ?? this.#ttsSectionIndex, range);
+        const visibleRange = this.view.resolveCFI(cfi).anchor(doc);
+        if (!visibleRange) return;
+        overlayer?.remove(HIGHLIGHT_KEY);
+        overlayer?.add(HIGHLIGHT_KEY, visibleRange, Overlayer[style], { color });
+      } catch (error) {
+        console.warn('Failed to highlight TTS range:', error);
+      }
     };
   }
 
   #clearHighlighter() {
-    const { overlayer } = (getPrimaryContent(this.view.renderer) || {}) as { overlayer: Overlayer };
-    overlayer?.remove(HIGHLIGHT_KEY);
+    try {
+      const { overlayer } = (this.#getPrimaryContent() || {}) as { overlayer?: Overlayer };
+      overlayer?.remove(HIGHLIGHT_KEY);
+    } catch {
+      // The renderer may already be destroyed when the book closes.
+    }
+  }
+
+  /**
+   * Enter headless mode: audio, the abort signal and the in-flight speak
+   * generator stay untouched while layout-dependent callbacks are severed.
+   * view.close() keeps view.book (and its section documents) alive, so
+   * navigation can continue without a renderer.
+   */
+  detachView() {
+    if (!this.#attached) return;
+    this.#tts = this.#getTts();
+    this.#clearHighlighter();
+    this.#attached = false;
+    this.preprocessCallback = undefined;
+    this.onSectionChange = undefined;
+    this.view.tts = null;
+  }
+
+  async #initTTSForSection(sectionIndex: number, doc?: Document): Promise<boolean> {
+    const sections = this.view.book.sections;
+    if (!sections || sectionIndex < 0 || sectionIndex >= sections.length) return false;
+
+    if (!doc) {
+      const content = this.#getPrimaryContent();
+      if (content?.doc && (content.index ?? 0) === sectionIndex) {
+        doc = content.doc;
+      } else {
+        doc = await sections[sectionIndex]?.createDocument?.();
+      }
+    }
+    if (!doc) return false;
+
+    if (this.#tts && this.#tts.doc === doc) {
+      this.#ttsSectionIndex = sectionIndex;
+      if (this.#attached) this.view.tts = this.#tts;
+      return true;
+    }
+
+    let granularity: TTSGranularity = this.view.language?.isCJK ? 'sentence' : 'word';
+    const supportedGranularities = this.ttsClient.getGranularities();
+    if (!supportedGranularities.includes(granularity)) {
+      granularity = supportedGranularities[0]!;
+    }
+
+    const { TTS } = await import('foliate-js/tts.js');
+    this.#tts = new TTS(
+      doc,
+      textWalker,
+      this.#getNodeFilter(),
+      this.#getHighlighter(),
+      granularity,
+    );
+    this.#ttsSectionIndex = sectionIndex;
+    this.#lyricsCache = null;
+    this.#currentSentenceIndex = -1;
+    this.#lastMarkRange = null;
+    if (this.#attached) this.view.tts = this.#tts;
+    return true;
   }
 
   async initViewTTS(options?: TTSHighlightOptions) {
@@ -113,35 +240,88 @@ export class TTSController extends EventTarget {
       this.options.style = options.style;
       this.options.color = options.color;
     }
-    let granularity: TTSGranularity = this.view.language.isCJK ? 'sentence' : 'word';
-    const supportedGranularities = this.ttsClient.getGranularities();
-    if (!supportedGranularities.includes(granularity)) {
-      granularity = supportedGranularities[0]!;
-    }
-    await this.view.initTTS(
-      granularity,
-      createRejectFilter({
-        tags: ['rt'],
-        contents: [{ tag: 'a', content: /^[\[\(]?[\*\d]+[\)\]]?$/ }],
-      }),
-      this.#getHighlighter(),
-    );
+    if (!this.#attached) return;
+    const content = this.#getPrimaryContent();
+    const sectionIndex = content?.index ?? this.view.renderer?.primaryIndex ?? 0;
+    await this.#initTTSForSection(sectionIndex, content?.doc);
   }
 
   // Navigate the view to the next section so TTS follows its own location
   // instead of paging forward from wherever the user has scrolled the view.
-  // Navigation is awaited because TTS can only read the rendered document.
+  // Headless playback reads the next section document directly because the
+  // renderer no longer exists once the book is closed.
   async #gotoNextSection(): Promise<boolean> {
-    const currentIndex = getPrimaryContent(this.view.renderer)?.index;
     const sections = this.view.book.sections;
-    if (currentIndex === undefined || !sections) return false;
-    const nextIndex = currentIndex + 1;
-    if (nextIndex >= sections.length) return false;
-    if (this.onSectionChange) {
-      await this.onSectionChange(nextIndex);
-    } else {
-      await this.view.renderer.goTo?.({ index: nextIndex });
+    const nextIndex = this.#ttsSectionIndex + 1;
+    if (!sections || nextIndex >= sections.length) return false;
+    if (this.#attached) {
+      if (this.onSectionChange) {
+        await this.onSectionChange(nextIndex);
+      } else {
+        await this.view.renderer.goTo?.({ index: nextIndex });
+      }
     }
+    return this.#initTTSForSection(nextIndex);
+  }
+
+  /**
+   * Enumerate the current section's sentences for the lyrics-style view.
+   * The ranges double as jump targets for "tap a line to read it".
+   */
+  getLyrics(): TTSLyrics | null {
+    const tts = this.#getTts();
+    if (!tts || !tts.doc) return null;
+
+    if (!this.#lyricsCache || this.#lyricsCache.doc !== tts.doc) {
+      const entries: TTSLyricEntry[] = [];
+      for (const entry of getSentences(tts.doc, textWalker, this.#getNodeFilter(), 'sentence')) {
+        const text = entry.range.toString().trim();
+        if (!text) continue;
+        entries.push({ text, markName: entry.markName, range: entry.range });
+      }
+      this.#lyricsCache = { doc: tts.doc, sectionIndex: this.#ttsSectionIndex, entries };
+    }
+
+    this.#currentSentenceIndex = this.#indexOfLyricRange(this.#lastMarkRange);
+    return {
+      sectionIndex: this.#lyricsCache.sectionIndex,
+      sentences: this.#lyricsCache.entries.map((entry) => entry.text),
+      currentIndex: this.#currentSentenceIndex,
+    };
+  }
+
+  #indexOfLyricRange(range: Range | null): number {
+    if (!range || !this.#lyricsCache) return -1;
+    const entries = this.#lyricsCache.entries;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!;
+      try {
+        if (
+          entry.range.compareBoundaryPoints(Range.START_TO_START, range) <= 0 &&
+          entry.range.compareBoundaryPoints(Range.END_TO_END, range) >= 0
+        ) {
+          return i;
+        }
+      } catch {
+        return -1;
+      }
+    }
+    return -1;
+  }
+
+  /** Jump to and speak a sentence from the current section's lyric list. */
+  async speakSentenceAt(index: number): Promise<boolean> {
+    await this.initViewTTS();
+    this.getLyrics();
+    const entry = this.#lyricsCache?.entries[index];
+    const tts = this.#getTts();
+    if (!entry || !tts) return false;
+
+    await this.stop();
+    const ssml = tts.from(entry.range);
+    if (!ssml) return false;
+    this.#speak(ssml);
+    this.preloadNextSSML();
     return true;
   }
 
@@ -152,7 +332,7 @@ export class TTSController extends EventTarget {
   }
 
   async preloadNextSSML(count: number = 4) {
-    const tts = this.view.tts;
+    const tts = this.#getTts();
     if (!tts) return;
     let preloaded = 0;
     for (let i = 0; i < count; i++) {
@@ -278,7 +458,8 @@ export class TTSController extends EventTarget {
 
   async start() {
     await this.initViewTTS();
-    const ssml = this.state.includes('paused') ? this.view.tts?.resume() : this.view.tts?.start();
+    const tts = this.#getTts();
+    const ssml = this.state.includes('paused') ? tts?.resume() : tts?.start();
     if (this.state.includes('paused')) {
       this.resume();
     }
@@ -320,34 +501,44 @@ export class TTSController extends EventTarget {
   // goto previous mark/paragraph
   async backward(byMark = false) {
     await this.initViewTTS();
+    const tts = this.#getTts();
     if (this.state === 'playing') {
       await this.stop();
-      if (byMark) this.#speak(this.view.tts?.prevMark());
-      else this.#speak(this.view.tts?.prev());
+      if (byMark) this.#speak(tts?.prevMark());
+      else this.#speak(tts?.prev());
     } else {
       await this.stop();
       this.state = 'backward-paused';
-      if (byMark) this.view.tts?.prevMark(true);
-      else this.view.tts?.prev(true);
+      const ssml = byMark ? tts?.prevMark(true) : tts?.prev(true);
+      this.#dispatchPausedNavigationMark(ssml);
     }
   }
 
   // goto next mark/paragraph
   async forward(byMark = false) {
     await this.initViewTTS();
+    const tts = this.#getTts();
     if (this.state === 'playing') {
       await this.stop();
-      if (byMark) this.#speak(this.view.tts?.nextMark());
+      if (byMark) this.#speak(tts?.nextMark());
       else {
-        this.#speak(this.view.tts?.next());
+        this.#speak(tts?.next());
         this.preloadNextSSML();
       }
     } else {
       await this.stop();
       this.state = 'forward-paused';
-      if (byMark) this.view.tts?.nextMark(true);
-      else this.view.tts?.next(true);
+      const ssml = byMark ? tts?.nextMark(true) : tts?.next(true);
+      this.#dispatchPausedNavigationMark(ssml);
     }
+  }
+
+  // Paused prev/next moves the TTS cursor without speaking; surface the new
+  // first mark so lyrics/cursor followers stay in sync.
+  #dispatchPausedNavigationMark(ssml: string | undefined) {
+    if (!ssml) return;
+    const { marks } = parseSSMLMarks(ssml);
+    if (marks[0]) this.dispatchSpeakMark(marks[0]);
   }
 
   async setLang(lang: string) {
@@ -415,10 +606,43 @@ export class TTSController extends EventTarget {
   }
 
   dispatchSpeakMark(mark?: TTSMark) {
-    this.dispatchEvent(new CustomEvent('tts-speak-mark', { detail: mark || { text: '' } }));
-    if (mark) {
-      const range = this.view.tts?.setMark(mark.name);
-      this.dispatchEvent(new CustomEvent('tts-highlight-mark', { detail: range }));
+    if (!mark) {
+      this.dispatchEvent(new CustomEvent('tts-speak-mark', { detail: { text: '' } }));
+      return;
+    }
+
+    const range = this.#getTts()?.setMark(mark.name);
+    this.#lastMarkRange = range ?? null;
+    let sentenceIndex = this.#currentSentenceIndex;
+    if (this.#lyricsCache) {
+      sentenceIndex = this.#indexOfLyricRange(this.#lastMarkRange);
+      this.#currentSentenceIndex = sentenceIndex;
+    }
+
+    // Consumers read the controller's lyrics position in this event, so the
+    // mark bookkeeping above must happen first.
+    this.dispatchEvent(new CustomEvent('tts-speak-mark', { detail: mark }));
+    if (this.#lyricsCache) {
+      this.dispatchEvent(
+        new CustomEvent('tts-sentence-change', {
+          detail: { sectionIndex: this.#ttsSectionIndex, sentenceIndex },
+        }),
+      );
+    }
+    // Ranges from a closed (headless) document cannot drive the new view's
+    // overlay; the reader adopts the session without re-attaching it.
+    if (this.#attached) {
+      let visibleRange = range;
+      const content = this.#getPrimaryContent();
+      if (visibleRange && content?.doc && content.index === this.#ttsSectionIndex) {
+        try {
+          const cfi = this.view.getCFI(this.#ttsSectionIndex, visibleRange);
+          visibleRange = this.view.resolveCFI(cfi).anchor(content.doc) ?? visibleRange;
+        } catch {
+          // Keep the original range if the section document is mid-render.
+        }
+      }
+      this.dispatchEvent(new CustomEvent('tts-highlight-mark', { detail: visibleRange }));
     }
   }
 
@@ -429,8 +653,15 @@ export class TTSController extends EventTarget {
 
   async shutdown() {
     await this.stop();
-    this.#clearHighlighter();
-    this.view.tts = null;
+    if (this.#attached) {
+      this.#clearHighlighter();
+    }
+    if (this.view?.tts === this.#tts) {
+      this.view.tts = null;
+    }
+    this.#attached = false;
+    this.#tts = null;
+    this.#lyricsCache = null;
     if (this.ttsWebClient.initialized) {
       await this.ttsWebClient.shutdown();
     }

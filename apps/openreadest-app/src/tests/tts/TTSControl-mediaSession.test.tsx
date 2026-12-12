@@ -12,7 +12,7 @@ const state = vi.hoisted(() => ({
   imageGate: null as Promise<void> | null,
   initGate: null as Promise<void> | null,
   setTTSEnabled: null as unknown as (key: string, enabled: boolean) => void,
-  view: { tts: { from: () => '<speak>hi</speak>' }, deselect: vi.fn() },
+  view: { tts: { from: () => '<speak>hi</speak>' }, deselect: vi.fn(), isConnected: true },
   viewSettings: {
     ttsLocation: '',
     ttsHighlightOptions: { style: 'highlight', color: '#ffff00' },
@@ -34,7 +34,14 @@ vi.mock('@/libs/mediaSession', () => {
       else delete this.handlers[action];
     }
   }
-  return { TauriMediaSession, getMediaSession: () => state.session };
+  return {
+    TauriMediaSession,
+    getMediaSession: () => state.session,
+    bindTTSMediaSessionActions: vi.fn(),
+    deactivateTTSMediaSession: vi.fn(async () => {}),
+    updateTTSMediaSessionMetadata: vi.fn(async () => {}),
+    updateTTSMediaSessionPlaybackState: vi.fn(async () => {}),
+  };
 });
 
 vi.mock('@/services/tts', () => {
@@ -85,8 +92,12 @@ vi.mock('@/store/readerStore', () => ({
     setTTSEnabled: state.setTTSEnabled,
   }),
 }));
-vi.mock('@/store/proofreadStore', () => ({ useProofreadStore: () => ({ getMergedRules: () => [] }) }));
-vi.mock('@/services/transformers/proofread', () => ({ proofreadTransformer: { transform: vi.fn() } }));
+vi.mock('@/store/proofreadStore', () => ({
+  useProofreadStore: () => ({ getMergedRules: () => [] }),
+}));
+vi.mock('@/services/transformers/proofread', () => ({
+  proofreadTransformer: { transform: vi.fn() },
+}));
 vi.mock('@/hooks/useTranslation', () => ({ useTranslation: () => (s: string) => s }));
 vi.mock('@/hooks/useResponsiveSize', () => ({ useResponsiveSize: (n: number) => n }));
 vi.mock('@/hooks/useTtsStatsRecorder', () => ({ useTtsStatsRecorder: () => {} }));
@@ -110,6 +121,8 @@ vi.mock('@/app/reader/components/tts/TTSBar', () => ({ default: () => null }));
 import TTSControl from '@/app/reader/components/tts/TTSControl';
 import { TauriMediaSession } from '@/libs/mediaSession';
 import type { MediaSessionState } from '@/libs/mediaSession';
+import { useTtsPlayerStore } from '@/store/ttsPlayerStore';
+import { TTSController } from '@/services/tts';
 
 const KEY = 'book1-view1';
 const insets = { top: 0, right: 0, bottom: 0, left: 0 };
@@ -141,8 +154,11 @@ beforeEach(() => {
   vi.spyOn(console, 'error').mockImplementation(() => {});
 });
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
+  await act(async () => {
+    await useTtsPlayerStore.getState().stop();
+  });
   vi.restoreAllMocks();
 });
 
@@ -154,14 +170,59 @@ describe('TTSControl media session lifecycle', () => {
     expect(deinitCalls()).toBe(0);
   });
 
-  it('deactivates once on unmount', async () => {
+  it('releases a background session before activating the new reader session', async () => {
+    const order: string[] = [];
+    const backgroundKey = 'otherbook-view9';
+    const oldController = new TTSController(null, state.view as never);
+    useTtsPlayerStore.getState().claimSession({
+      book: {
+        bookKey: backgroundKey,
+        bookHash: 'otherbook',
+        title: 'Other',
+        author: 'A',
+        coverUrl: '',
+      },
+      controller: oldController,
+      sentences: [],
+      currentIndex: 0,
+      sectionIndex: 0,
+      rate: 1,
+      voiceId: '',
+      voiceLang: 'en',
+    });
+    useTtsPlayerStore.getState().detachToBackground(backgroundKey, {
+      mediaSession: state.session as never,
+    });
+
+    session().setActive.mockImplementation(async (s) => {
+      if (s.active) order.push('activate');
+    });
+    const media = await import('@/libs/mediaSession');
+    vi.mocked(media.deactivateTTSMediaSession).mockImplementationOnce(async () => {
+      order.push('deactivate');
+    });
+
+    render(<TTSControl bookKey={KEY} gridInsets={insets} />);
+    await speak();
+
+    expect(oldController.shutdown as unknown as Mock).toHaveBeenCalledTimes(1);
+    expect(order).toEqual(['deactivate', 'activate']);
+    const activeSession = useTtsPlayerStore.getState().session;
+    expect(activeSession?.controller).toBe(lastController());
+    expect(activeSession?.detached).toBe(false);
+  });
+
+  it('hands the live session to the global player on unmount', async () => {
     const { unmount } = render(<TTSControl bookKey={KEY} gridInsets={insets} />);
     await speak();
     const controller = lastController();
     unmount();
     await act(async () => {});
-    expect(controller.shutdown).toHaveBeenCalledTimes(1);
-    expect(deinitCalls()).toBe(1);
+    expect(controller.shutdown).not.toHaveBeenCalled();
+    expect(deinitCalls()).toBe(0);
+    const session = useTtsPlayerStore.getState().session;
+    expect(session?.controller).toBe(controller);
+    expect(session?.detached).toBe(true);
   });
 
   it('deactivates on Close/Back (tts-stop)', async () => {
@@ -271,5 +332,30 @@ describe('TTSControl media session lifecycle', () => {
     expect(state.setTTSEnabled).toHaveBeenLastCalledWith(KEY, false);
     expect(state.setTTSEnabled).not.toHaveBeenCalledWith(KEY, true);
     expect(deinitCalls()).toBe(1);
+  });
+
+  it('hands a live session to the global player when the book view is closed', async () => {
+    const view = state.view as { tts: unknown; isConnected: boolean };
+    const originalTts = view.tts;
+    render(<TTSControl bookKey={KEY} gridInsets={insets} />);
+    await speak();
+    const controller = lastController();
+
+    // ReaderContent closes and removes the view before dispatching tts-stop.
+    view.tts = null;
+    view.isConnected = false;
+    await stop();
+
+    expect(controller.shutdown).not.toHaveBeenCalled();
+    expect(deinitCalls()).toBe(0);
+    const session = useTtsPlayerStore.getState().session;
+    expect(session?.controller).toBe(controller);
+    expect(session?.detached).toBe(true);
+
+    view.tts = originalTts;
+    view.isConnected = true;
+    await act(async () => {
+      await useTtsPlayerStore.getState().stop();
+    });
   });
 });

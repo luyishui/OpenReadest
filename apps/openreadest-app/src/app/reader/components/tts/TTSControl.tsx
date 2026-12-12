@@ -7,6 +7,7 @@ import { useSettingsStore } from '@/store/settingsStore';
 import { useBookDataStore } from '@/store/bookDataStore';
 import { useReaderStore } from '@/store/readerStore';
 import { useProofreadStore } from '@/store/proofreadStore';
+import { useTtsPlayerStore } from '@/store/ttsPlayerStore';
 import { TransformContext } from '@/services/transformers/types';
 import { proofreadTransformer } from '@/services/transformers/proofread';
 import { useTranslation } from '@/hooks/useTranslation';
@@ -28,6 +29,7 @@ import Popup from '@/components/Popup';
 import TTSPanel from './TTSPanel';
 import TTSIcon from './TTSIcon';
 import TTSBar from './TTSBar';
+import TTSLyricsView from './TTSLyricsView';
 
 const POPUP_WIDTH = 282;
 const POPUP_HEIGHT = 160;
@@ -54,6 +56,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
   const [isPaused, setIsPaused] = useState(false);
   const [showIndicator, setShowIndicator] = useState(false);
   const [showPanel, setShowPanel] = useState(false);
+  const [showLyrics, setShowLyrics] = useState(false);
   const [showTTSBar, setShowTTSBar] = useState(() => !!viewSettings?.showTTSBar);
   const [panelPosition, setPanelPosition] = useState<Position>();
   const [trianglePosition, setTrianglePosition] = useState<Position>();
@@ -82,6 +85,28 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
 
   // Reading statistics: time spent listening counts as reading (P3).
   useTtsStatsRecorder(bookKey, isPlaying, ttsController);
+
+  // A background session from a previously closed reader keeps playing. Adopt
+  // it when the same book reopens so the in-reader controls stay authoritative
+  // instead of spawning a second controller.
+  useEffect(() => {
+    if (ttsControllerRef.current) return;
+    const bookHash = bookKey.split('-')[0]!;
+    const session = useTtsPlayerStore.getState().getSessionByHash(bookHash);
+    if (!session || session.controller.state === 'stopped') return;
+    const controller = session.controller;
+    ttsControllerRef.current = controller;
+    setTtsController(controller);
+    setTtsClientsInitialized(true);
+    setShowIndicator(true);
+    setIsPlaying(controller.state === 'playing');
+    setIsPaused(controller.state.includes('paused'));
+    setTTSEnabled(bookKey, true);
+    useTtsPlayerStore.getState().attachReader(bookKey);
+    const speakingLang = controller.getSpeakingLang?.();
+    if (speakingLang) setTtsLang(speakingLang);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bookKey]);
 
   // this enables WebAudio to play even when the mute toggle switch is ON
   const unblockAudio = () => {
@@ -173,12 +198,41 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
     const startGen = startGenRef;
     return () => {
       startGen.current++;
-      if (ttsControllerRef.current) {
-        ttsControllerRef.current.shutdown();
-        ttsControllerRef.current = null;
+      const controller = ttsControllerRef.current;
+      const store = useTtsPlayerStore.getState();
+      const session = store.session;
+      const detached = controller ? store.hasDetachedSession(controller) : false;
+      const liveSession =
+        !!controller && session?.controller === controller && controller.state !== 'stopped';
+
+      if (controller && !detached && liveSession) {
+        // Route changes, pane closes and desktop grid closes can unmount the
+        // reader before ReaderContent dispatches tts-stop. Hand the live
+        // session to the global player instead of killing the audio.
+        store.detachToBackground(bookKey, {
+          mediaSession: mediaSessionRef.current,
+          keepAliveAudio: unblockerAudioRef.current,
+          teardown: async () => {
+            if (appService?.isIOSApp) {
+              await invokeUseBackgroundAudio({ enabled: false });
+            }
+          },
+        });
+        mediaSessionRef.current = null;
+        mediaSessionActiveRef.current = false;
+        unblockerAudioRef.current = null;
+      } else if (controller && !detached) {
+        controller.shutdown();
+        store.clearSession(bookKey, true);
       }
-      releaseUnblockAudio();
-      deinitMediaSession();
+
+      ttsControllerRef.current = null;
+      // A detached session and its media session/keep-alive audio now belong
+      // to the global player store.
+      if (!detached && !liveSession) {
+        releaseUnblockAudio();
+        deinitMediaSession();
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -444,6 +498,18 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
     };
 
     try {
+      // A background session owns the OS media session. Release it before this
+      // reader activates a new one; otherwise the old wrapper's deactivate can
+      // stop the freshly activated native foreground service or clobber the
+      // shared web media session.
+      if (useTtsPlayerStore.getState().session) {
+        await useTtsPlayerStore.getState().stop();
+        if (isStale()) return;
+        if (ttsControllerRef.current) {
+          ttsControllerRef.current = null;
+          setTtsController(null);
+        }
+      }
       if (appService?.isIOSApp) {
         await invokeUseBackgroundAudio({ enabled: true });
         if (isStale()) return;
@@ -491,6 +557,26 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
         ttsController.setRate(viewSettings.ttsRate);
         ttsController.speak(ssml, oneTime);
         ttsController.setTargetLang(getTTSTargetLang() || '');
+
+        if (!oneTime) {
+          const lyrics = ttsController.getLyrics?.();
+          useTtsPlayerStore.getState().claimSession({
+            book: {
+              bookKey,
+              bookHash: bookData.book.hash,
+              title: bookData.book.title,
+              author: bookData.book.author,
+              coverUrl: bookData.book.coverImageUrl || '',
+            },
+            controller: ttsController,
+            sentences: lyrics?.sentences ?? [],
+            currentIndex: lyrics?.currentIndex ?? -1,
+            sectionIndex: lyrics?.sectionIndex ?? 0,
+            rate: viewSettings.ttsRate,
+            voiceId: ttsController.getVoiceId?.() || '',
+            voiceLang: ttsController.getSpeakingLang?.() || lang,
+          });
+        }
       }
       setTtsClientsInitialized(true);
       setTTSEnabled(bookKey, true);
@@ -516,6 +602,45 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
   const handleTTSStop = async (event: CustomEvent) => {
     const { bookKey: ttsBookKey } = event.detail;
     if (bookKey !== ttsBookKey) return;
+
+    // ReaderContent closes the view before dispatching tts-stop when leaving
+    // the book. view.tts is already null at that point, which distinguishes a
+    // book close from an explicit stop and lets the audio continue in the
+    // global mini player.
+    const view = getView(bookKey);
+    const controller = ttsControllerRef.current;
+    const session = useTtsPlayerStore.getState().session;
+    if (
+      (!view || (!view.tts && view.isConnected === false)) &&
+      controller &&
+      session?.controller === controller &&
+      controller.state !== 'stopped'
+    ) {
+      startGenRef.current++;
+      if (view) setTTSEnabled(bookKey, false);
+      useTtsPlayerStore.getState().detachToBackground(bookKey, {
+        mediaSession: mediaSessionRef.current,
+        keepAliveAudio: unblockerAudioRef.current,
+        teardown: async () => {
+          if (appService?.isIOSApp) {
+            await invokeUseBackgroundAudio({ enabled: false });
+          }
+        },
+      });
+      // Ownership of these resources moved to the store; the unmount cleanup
+      // must not release them.
+      mediaSessionRef.current = null;
+      mediaSessionActiveRef.current = false;
+      unblockerAudioRef.current = null;
+      ttsControllerRef.current = null;
+      setTtsController(null);
+      setIsPlaying(false);
+      setIsPaused(true);
+      setShowPanel(false);
+      setShowIndicator(false);
+      return;
+    }
+
     await handleStop(bookKey);
   };
 
@@ -585,6 +710,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
         releaseUnblockAudio();
       }
       await deinitMediaSession();
+      await useTtsPlayerStore.getState().clearSession(bookKey, true);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [appService],
@@ -613,6 +739,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
         } else {
           await ttsController.setRate(rate);
         }
+        useTtsPlayerStore.getState().setRateValue(rate);
       }
     }, 3000),
     [],
@@ -630,6 +757,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
         } else {
           await ttsController.setVoice(voice, lang);
         }
+        useTtsPlayerStore.getState().setVoiceValue(voice, lang);
       }
     }, 3000),
     [],
@@ -837,6 +965,10 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
             onGetVoiceId={handleGetVoiceId}
             onSelectTimeout={handleSelectTimeout}
             onToogleTTSBar={handleToggleTTSBar}
+            onShowLyrics={() => {
+              setShowPanel(false);
+              setShowLyrics(true);
+            }}
           />
         </Popup>
       )}
@@ -850,6 +982,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
           gridInsets={gridInsets}
         />
       )}
+      {showLyrics && <TTSLyricsView bookKey={bookKey} onClose={() => setShowLyrics(false)} />}
     </>
   );
 };

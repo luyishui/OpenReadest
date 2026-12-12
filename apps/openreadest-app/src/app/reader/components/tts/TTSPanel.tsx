@@ -1,9 +1,16 @@
 import clsx from 'clsx';
 import React, { useState, ChangeEvent, useEffect } from 'react';
-import { MdPlayCircle, MdPauseCircle, MdFastRewind, MdFastForward, MdAlarm } from 'react-icons/md';
+import {
+  MdPlayCircle,
+  MdPauseCircle,
+  MdFastRewind,
+  MdFastForward,
+  MdAlarm,
+  MdCheck,
+  MdOutlineLyrics,
+} from 'react-icons/md';
 import { TbChevronCompactDown, TbChevronCompactUp } from 'react-icons/tb';
 import { RiVoiceAiFill } from 'react-icons/ri';
-import { MdCheck } from 'react-icons/md';
 import { TTSVoicesGroup } from '@/services/tts';
 import { useEnv } from '@/context/EnvContext';
 import { useReaderStore } from '@/store/readerStore';
@@ -27,6 +34,7 @@ type TTSPanelProps = {
   onGetVoiceId: () => string;
   onSelectTimeout: (bookKey: string, value: number) => void;
   onToogleTTSBar: () => void;
+  onShowLyrics: () => void;
 };
 
 const getTTSTimeoutOptions = (_: TranslationFunc) => {
@@ -116,6 +124,7 @@ const TTSPanel = ({
   onGetVoiceId,
   onSelectTimeout,
   onToogleTTSBar,
+  onShowLyrics,
 }: TTSPanelProps) => {
   const _ = useTranslation();
   const { envConfig } = useEnv();
@@ -375,6 +384,15 @@ const TTSPanel = ({
             })}
           </ul>
         </div>
+
+        <button
+          onClick={onShowLyrics}
+          className='rounded-full p-1 transition-transform duration-200 hover:scale-105'
+          title={_('Lyrics')}
+          aria-label={_('Lyrics')}
+        >
+          <MdOutlineLyrics size={iconSize32} />
+        </button>
       </div>
       <div className='flex h-4 items-center justify-center opacity-60 transition-transform duration-200 hover:scale-105 hover:opacity-100'>
         <button

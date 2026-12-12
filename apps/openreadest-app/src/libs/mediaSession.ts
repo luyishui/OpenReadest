@@ -165,3 +165,131 @@ export function getMediaSession() {
   }
   return null;
 }
+
+export type TTSMediaSession = MediaSession | TauriMediaSession;
+
+export interface TTSMediaActionHandlers {
+  play: () => void;
+  pause: () => void;
+  stop: () => void;
+  next: () => void;
+  previous: () => void;
+  seekForward: () => void;
+  seekBackward: () => void;
+}
+
+export interface TTSMediaMetadataInput {
+  title: string;
+  artist: string;
+  album: string;
+  artwork?: string;
+}
+
+const TTS_MEDIA_ACTIONS: MediaSessionAction[] = [
+  'play',
+  'pause',
+  'stop',
+  'nexttrack',
+  'previoustrack',
+  'seekforward',
+  'seekbackward',
+];
+
+function setActionHandlerSafe(
+  session: TTSMediaSession,
+  action: MediaSessionAction,
+  handler: (() => void) | null,
+) {
+  try {
+    session.setActionHandler(action, handler);
+  } catch {
+    // Some engines reject unsupported actions; they are best-effort.
+  }
+}
+
+/**
+ * Bind lock-screen / system media controls to the background TTS player.
+ * Rebinding is intentional: the global player takes over from the reader
+ * component when the book closes.
+ */
+export function bindTTSMediaSessionActions(
+  session: TTSMediaSession,
+  handlers: TTSMediaActionHandlers,
+) {
+  const mapping: Partial<Record<MediaSessionAction, () => void>> = {
+    play: handlers.play,
+    pause: handlers.pause,
+    stop: handlers.stop,
+    nexttrack: handlers.next,
+    previoustrack: handlers.previous,
+    seekforward: handlers.seekForward,
+    seekbackward: handlers.seekBackward,
+  };
+  for (const action of TTS_MEDIA_ACTIONS) {
+    const handler = mapping[action];
+    if (handler) setActionHandlerSafe(session, action, handler);
+  }
+}
+
+export function unbindTTSMediaSessionActions(session: TTSMediaSession) {
+  for (const action of TTS_MEDIA_ACTIONS) {
+    setActionHandlerSafe(session, action, null);
+  }
+}
+
+export async function updateTTSMediaSessionMetadata(
+  session: TTSMediaSession,
+  metadata: TTSMediaMetadataInput,
+): Promise<void> {
+  try {
+    if (session instanceof TauriMediaSession) {
+      await session.updateMetadata({
+        title: metadata.title,
+        artist: metadata.artist,
+        album: metadata.album,
+        artwork: metadata.artwork || '',
+      });
+    } else if (typeof MediaMetadata !== 'undefined') {
+      session.metadata = new MediaMetadata({
+        title: metadata.title,
+        artist: metadata.artist,
+        album: metadata.album,
+        artwork: metadata.artwork
+          ? [{ src: metadata.artwork, sizes: '512x512', type: 'image/png' }]
+          : [],
+      });
+    }
+  } catch (error) {
+    console.warn('Failed to update TTS media metadata:', error);
+  }
+}
+
+export async function updateTTSMediaSessionPlaybackState(
+  session: TTSMediaSession,
+  playing: boolean,
+): Promise<void> {
+  try {
+    if (session instanceof TauriMediaSession) {
+      await session.updatePlaybackState({ playing });
+    } else {
+      session.playbackState = playing ? 'playing' : 'paused';
+    }
+  } catch (error) {
+    console.warn('Failed to update TTS media playback state:', error);
+  }
+}
+
+/** Clear handlers and release the OS media session. */
+export async function deactivateTTSMediaSession(session: TTSMediaSession): Promise<void> {
+  unbindTTSMediaSessionActions(session);
+  try {
+    if (session instanceof TauriMediaSession) {
+      await session.setActive({ active: false });
+    } else {
+      session.metadata = null;
+      session.playbackState = 'none';
+    }
+  } catch (error) {
+    console.warn('Failed to deactivate TTS media session:', error);
+  }
+}

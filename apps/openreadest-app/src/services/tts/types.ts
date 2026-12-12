@@ -25,3 +25,10 @@ export type TTSMark = {
   text: string;
   language: string;
 };
+
+/** Sentence list for the lyrics-style follow-along view. */
+export type TTSLyrics = {
+  sectionIndex: number;
+  sentences: string[];
+  currentIndex: number;
+};
