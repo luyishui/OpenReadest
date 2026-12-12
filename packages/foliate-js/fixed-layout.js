@@ -168,6 +168,14 @@ export const applyHorizontalScrollLockToDocument = (doc, locked) => {
     doc?.documentElement?.classList.toggle('horizontal-scroll-locked', !!locked)
 }
 
+// Apply to every page iframe, including pre-rendered hidden spreads that
+// `getContents()` intentionally filters out while they are not visible.
+export const applyHorizontalScrollLockToFrames = (root, locked) => {
+    if (!root?.querySelectorAll) return
+    for (const iframe of root.querySelectorAll('iframe'))
+        applyHorizontalScrollLockToDocument(iframe.contentDocument, locked)
+}
+
 // Align the SVG overlayer's coord system with the iframe's unscaled content.
 // When the iframe is visually scaled via CSS transform (non-PDF path),
 // getClientRects() inside the iframe returns positions in the iframe's native
@@ -502,6 +510,9 @@ export class FixedLayout extends HTMLElement {
         const transform = ({frame, styles}) => {
             let { element, iframe, width, height, blank, onZoom } = frame
             if (!iframe) return
+            // Re-apply the lock here as well as on load: a pre-rendered spread
+            // may have loaded while unlocked and is only made visible later.
+            this.#applyHorizontalScrollLock(iframe.contentDocument)
             if (onZoom) {
                 const p = onZoom({ doc: frame.iframe.contentDocument, scale, pageColors: this.#pageColors })
                 if (p?.then) {
@@ -697,6 +708,7 @@ export class FixedLayout extends HTMLElement {
             : [this.#left, this.#right]
         for (const frame of showingFrames) {
             if (!frame?.iframe) continue
+            this.#applyHorizontalScrollLock(frame.iframe.contentDocument)
             const index = frame.iframe.dataset.sectionIndex != null
                 ? parseInt(frame.iframe.dataset.sectionIndex) : undefined
             if (index != null && !this.#overlayers.has(index)) {
@@ -1234,12 +1246,9 @@ export class FixedLayout extends HTMLElement {
             this.style.overflowX = locked ? 'hidden' : ''
             this.style.touchAction = locked ? 'pan-y' : ''
         }
-        // Always (re)apply the class to loaded documents, even when the host
-        // value did not change: pages can have finished loading since the last
-        // call, and `#createFrame`/`#createScrollFrame` also apply it on load.
-        for (const content of this.getContents()) {
-            this.#applyHorizontalScrollLock(content.doc)
-        }
+        // Always (re)apply the class to every page iframe, including hidden
+        // pre-rendered spreads, even when the host value did not change.
+        applyHorizontalScrollLockToFrames(this.#root, locked)
     }
     get isOverflowX() {
         return this.#isOverflowX

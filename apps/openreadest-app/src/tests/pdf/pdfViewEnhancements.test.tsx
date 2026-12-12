@@ -20,7 +20,10 @@ import {
 import { PdfThumbnailsPanel } from '@/app/reader/components/pdf/PdfThumbnailsPanel';
 import { PdfZoomLockToggle } from '@/app/reader/components/pdf/PdfZoomLockToggle';
 import { shouldLockPdfHorizontalScroll } from '@/app/reader/components/pdf/pdfZoomLock';
-import { applyHorizontalScrollLockToDocument } from 'foliate-js/fixed-layout.js';
+import {
+  applyHorizontalScrollLockToDocument,
+  applyHorizontalScrollLockToFrames,
+} from 'foliate-js/fixed-layout.js';
 import { applyFixedlayoutStyles } from '@/utils/style';
 import type { ViewSettings } from '@/types/book';
 
@@ -282,6 +285,33 @@ describe('PDF zoom horizontal lock', () => {
     applyHorizontalScrollLockToDocument(doc, false);
     expect(doc.documentElement.classList.contains('horizontal-scroll-locked')).toBe(false);
     expect(() => applyHorizontalScrollLockToDocument(null, true)).not.toThrow();
+  });
+
+  it('applies the lock to hidden pre-rendered iframes as well as visible ones', () => {
+    const root = document.createElement('div');
+    const visible = document.createElement('iframe');
+    const hiddenWrapper = document.createElement('div');
+    hiddenWrapper.style.visibility = 'hidden';
+    const hidden = document.createElement('iframe');
+    hiddenWrapper.append(hidden);
+    root.append(visible, hiddenWrapper);
+    document.body.append(root);
+    try {
+      applyHorizontalScrollLockToFrames(root, true);
+      expect(
+        visible.contentDocument!.documentElement.classList.contains('horizontal-scroll-locked'),
+      ).toBe(true);
+      expect(
+        hidden.contentDocument!.documentElement.classList.contains('horizontal-scroll-locked'),
+      ).toBe(true);
+
+      applyHorizontalScrollLockToFrames(root, false);
+      expect(
+        hidden.contentDocument!.documentElement.classList.contains('horizontal-scroll-locked'),
+      ).toBe(false);
+    } finally {
+      root.remove();
+    }
   });
 
   it('hides the toggle until the PDF is zoomed and toggles state', () => {
