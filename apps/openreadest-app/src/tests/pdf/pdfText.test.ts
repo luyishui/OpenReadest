@@ -88,6 +88,18 @@ describe('pdfText.joinPdfPageTexts', () => {
     expect(joinPdfPageTexts(['', ''])).toBe('');
   });
 
+  it('keeps an explicit blank line at a page boundary', () => {
+    expect(joinPdfPageTexts(['Para one.\n\n', 'Para two.'])).toBe('Para one.\n\nPara two.');
+    expect(joinPdfPageTexts(['Para one.', '\n\nPara two.'])).toBe('Para one.\n\nPara two.');
+    expect(joinPdfPageTexts(['Para one.\n', 'Para two.'])).toBe('Para one. Para two.');
+  });
+
+  it('can ignore page-boundary paragraphs when requested', () => {
+    expect(joinPdfPageTexts(['Para one.\n\n', 'Para two.'], { preserveParagraphs: false })).toBe(
+      'Para one. Para two.',
+    );
+  });
+
   it('cleans each page before joining', () => {
     expect(joinPdfPageTexts(['an inter-', 'esting idea'])).toBe('an interesting idea');
   });

@@ -42,6 +42,9 @@ const renderGenerations = new WeakMap()
 // the new scale to the existing spans in place, keeping text-node identity (and
 // therefore CFI/offset anchors) stable.
 const textLayerCache = new WeakMap()
+// In-flight text-layer builds per document. A build clears and repopulates the
+// container, so concurrent renders must share one build instead of racing.
+const textLayerBuilds = new WeakMap()
 
 // Set up panning and selection event handlers once per iframe document
 const setupPanningEvents = (doc) => {
@@ -289,15 +292,39 @@ const render = async (page, doc, zoom, pageColors) => {
         }
     }
     if (!canReuse) {
-        // Clear text layer before re-rendering to prevent DOM accumulation
-        container.replaceChildren()
-        const textLayer = new pdfjsLib.TextLayer({
-            textContentSource: await page.streamTextContent(),
-            container, viewport: displayViewport,
-        })
-        await textLayer.render()
-        textLayerCache.set(doc, { textLayer, container })
+        // Serialize builds per document. A second render that lands mid-build
+        // must await the same layer: starting a competing TextLayer would let
+        // the stale instance append spans into the cleared container and poison
+        // the cache for all later zooms.
+        let build = textLayerBuilds.get(doc)
+        if (!build) {
+            build = (async () => {
+                // Clear text layer before re-rendering to prevent DOM accumulation
+                container.replaceChildren()
+                const textLayer = new pdfjsLib.TextLayer({
+                    textContentSource: await page.streamTextContent(),
+                    container, viewport: displayViewport,
+                })
+                await textLayer.render()
+                textLayerCache.set(doc, { textLayer, container })
+                return textLayer
+            })()
+            textLayerBuilds.set(doc, build)
+            const clearBuild = () => {
+                if (textLayerBuilds.get(doc) === build) textLayerBuilds.delete(doc)
+            }
+            build.then(clearBuild, clearBuild)
+        }
+        const built = await build
         textLayerRebuilt = true
+        // This render can be newer than the one that started the build; apply
+        // its viewport before handing the layer to the overlayer. Updating an
+        // already-correct layer is a no-op (pdf.js checks the scale).
+        try {
+            built.update({ viewport: displayViewport })
+        } catch {
+            // Keep the build-time scale rather than dropping the reusable layer.
+        }
     }
 
     // Bail out if superseded after async text layer render
@@ -325,9 +352,16 @@ const render = async (page, doc, zoom, pageColors) => {
 
     // fix text selection
     // https://github.com/mozilla/pdf.js/blob/642b9a5ae67ef642b9a8808fd9efd447e8c350e2/web/text_layer_builder.js#L105-L107
-    const endOfContent = document.createElement('div')
-    endOfContent.className = 'endOfContent'
-    container.append(endOfContent)
+    // Keep a single sentinel across in-place re-renders; the reuse path no
+    // longer clears the container, so appending unconditionally would stack one
+    // sentinel per zoom step.
+    const hasEndOfContent = Array.from(container.children)
+        .some(child => child.classList?.contains('endOfContent'))
+    if (!hasEndOfContent) {
+        const endOfContent = document.createElement('div')
+        endOfContent.className = 'endOfContent'
+        container.append(endOfContent)
+    }
 
     // Set up panning/selection event handlers once per document
     setupPanningEvents(doc)

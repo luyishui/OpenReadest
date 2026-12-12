@@ -16,6 +16,13 @@ import {
   mergePdfSelectionSegments,
   replacePdfSelectionPage,
 } from '../utils/pdfTextSelection';
+import {
+  addPdfBookNoteHighlights,
+  PdfHighlightOptions,
+  PdfHighlightView,
+  clearPdfRectHighlights,
+  renderPdfRectHighlights,
+} from '../utils/pdfTextHighlight';
 
 /**
  * Minimal shape of the foliate-js Overlayer used by the PDF selection hook.
@@ -91,6 +98,7 @@ export const usePdfSelection = (bookKey: string) => {
   const [selection, setSelection] = useState<PdfTextSelection | null>(null);
   const selectionRef = useRef<PdfTextSelection | null>(null);
   const highlightKeysRef = useRef<Set<string>>(new Set());
+  const rectHighlightDocsRef = useRef<Set<Document>>(new Set());
 
   const commitSelection = useCallback((next: PdfTextSelection | null) => {
     selectionRef.current = next;
@@ -191,32 +199,44 @@ export const usePdfSelection = (bookKey: string) => {
     [buildPageSegment, buildSegment, captureSelection, commitSelection, getLoadedContents],
   );
 
+  const clearSelectionHighlights = useCallback(
+    (target?: PdfTextSelection | null) => {
+      const view = getView(bookKey);
+      if (!view) return;
+      const contents = view.renderer.getContents();
+      const keys = target
+        ? new Set(
+            target.segments.map((segment) => `${getPdfSelectionKey(target)}:${segment.index}`),
+          )
+        : new Set(highlightKeysRef.current);
+      for (const key of keys) {
+        for (const content of contents) {
+          (content.overlayer as PdfOverlayer | undefined)?.remove(key);
+        }
+        highlightKeysRef.current.delete(key);
+      }
+      if (target) {
+        for (const segment of target.segments) {
+          const content = contents.find((item) => item.index === segment.index);
+          if (content?.doc) clearPdfRectHighlights(content.doc);
+        }
+      } else {
+        for (const doc of rectHighlightDocsRef.current) clearPdfRectHighlights(doc);
+        rectHighlightDocsRef.current.clear();
+      }
+    },
+    [bookKey, getView],
+  );
+
   const clearSelection = useCallback(() => {
+    clearSelectionHighlights();
     commitSelection(null);
-  }, [commitSelection]);
+  }, [clearSelectionHighlights, commitSelection]);
 
   const toBookNotes = useCallback((options: PdfBookNoteOptions = {}): BookNote[] => {
     const current = selectionRef.current;
     return current ? createPdfBookNotes(current, options) : [];
   }, []);
-
-  const clearSelectionHighlights = useCallback(
-    (target?: PdfTextSelection | null) => {
-      const current = target ?? selectionRef.current;
-      if (!current) return;
-      const view = getView(bookKey);
-      if (!view) return;
-      const selectionKey = getPdfSelectionKey(current);
-      for (const segment of current.segments) {
-        const content = view.renderer.getContents().find((item) => item.index === segment.index);
-        const overlayer = content?.overlayer as PdfOverlayer | undefined;
-        const key = `${selectionKey}:${segment.index}`;
-        overlayer?.remove(key);
-        highlightKeysRef.current.delete(key);
-      }
-    },
-    [bookKey, getView],
-  );
 
   const drawSelectionHighlights = useCallback(
     (options: PdfSelectionHighlightOptions = {}, target?: PdfTextSelection | null) => {
@@ -224,22 +244,37 @@ export const usePdfSelection = (bookKey: string) => {
       if (!current) return;
       const view = getView(bookKey);
       if (!view) return;
+      clearSelectionHighlights();
       const color = options.color ?? '#ffd400';
       const selectionKey = getPdfSelectionKey(current);
       for (const segment of current.segments) {
         const content = view.renderer.getContents().find((item) => item.index === segment.index);
-        const overlayer = content?.overlayer as PdfOverlayer | undefined;
-        if (!content?.doc || !overlayer) continue;
+        if (!content?.doc) continue;
+        const overlayer = content.overlayer as PdfOverlayer | undefined;
         const range = createRangeFromTextLayerOffsets(
           content.doc,
           segment.startOffset,
           segment.endOffset,
         );
-        if (!range) continue;
         const key = `${selectionKey}:${segment.index}`;
-        overlayer.add(key, range, Overlayer.highlight, { color });
-        highlightKeysRef.current.add(key);
+        if (range && overlayer) {
+          overlayer.add(key, range, Overlayer.highlight, { color });
+          highlightKeysRef.current.add(key);
+        } else if (segment.rects.length) {
+          // The text layer changed under us; geometry still renders at any zoom.
+          renderPdfRectHighlights(content.doc, [{ id: key, pdfRects: segment.rects }], { color });
+          rectHighlightDocsRef.current.add(content.doc);
+        }
       }
+    },
+    [bookKey, getView, clearSelectionHighlights],
+  );
+
+  const drawPdfNoteHighlights = useCallback(
+    (notes: BookNote[], options: PdfHighlightOptions = {}) => {
+      const view = getView(bookKey);
+      if (!view) return { drawn: 0, fallback: 0 };
+      return addPdfBookNoteHighlights(view as unknown as PdfHighlightView, notes, options);
     },
     [bookKey, getView],
   );
@@ -252,5 +287,6 @@ export const usePdfSelection = (bookKey: string) => {
     toBookNotes,
     drawSelectionHighlights,
     clearSelectionHighlights,
+    drawPdfNoteHighlights,
   };
 };

@@ -158,20 +158,24 @@ export const joinPdfPageTexts = (
   pages: readonly string[],
   options: PdfTextCleanupOptions = {},
 ): string => {
-  const cleaned = pages
-    .map((page) => cleanPdfText(page, options))
-    .filter((page) => page.trim().length > 0);
-  if (cleaned.length === 0) return '';
+  const { preserveParagraphs = true } = options;
+  const entries = pages
+    .map((page) => ({
+      text: cleanPdfText(page, options),
+      leadingBlank: /^\s*\n[ \t]*\n/.test(page),
+      trailingBlank: /\n[ \t]*\n\s*$/.test(page),
+    }))
+    .filter((entry) => entry.text.trim().length > 0);
+  if (entries.length === 0) return '';
 
-  let result = cleaned[0]!;
-  for (let i = 1; i < cleaned.length; i++) {
-    const next = cleaned[i]!;
-    const endsWithParagraph = /\n\s*$/.test(result);
-    const startsWithParagraph = /^\s*\n/.test(next);
-    if (endsWithParagraph || startsWithParagraph) {
-      result = `${result.replace(/\n+$/, '')}\n\n${next.replace(/^\n+/, '')}`;
+  let result = entries[0]!.text;
+  for (let i = 1; i < entries.length; i++) {
+    const previous = entries[i - 1]!;
+    const current = entries[i]!;
+    if (preserveParagraphs && (previous.trailingBlank || current.leadingBlank)) {
+      result = `${result.replace(/\n+$/, '')}\n\n${current.text}`;
     } else {
-      result = joinPdfTextLines(result, next, options);
+      result = joinPdfTextLines(result, current.text, options);
     }
   }
   return result;
