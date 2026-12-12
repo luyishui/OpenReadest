@@ -1,5 +1,5 @@
 import { Book } from '@/types/book';
-import { isSameLang } from '@/utils/lang';
+import { detectLanguage, isSameLang } from '@/utils/lang';
 import { getLocale } from '@/utils/misc';
 
 const DAILY_USAGE_KEY = 'translationDailyUsage';
@@ -26,13 +26,47 @@ export const getDailyUsage = (date?: string): number | null => {
   return null;
 };
 
-export const isTranslationAvailable = (book?: Book | null, targetLanguage?: string | null) => {
-  if (!book || book.format === 'PDF') {
+const normalizeLanguage = (language?: string | null): string => {
+  const value = language?.trim();
+  if (!value || value.toLowerCase() === 'und') return '';
+  return value;
+};
+
+const getMetadataLanguage = (book: Book): string => {
+  const language = book.metadata?.language;
+  const value = Array.isArray(language) ? language.find((item) => !!item?.trim()) : language;
+  return normalizeLanguage(value);
+};
+
+/**
+ * Resolve the book language, including PDFs whose language only lives in the
+ * document metadata (or not at all). For a PDF without metadata, callers can
+ * pass a sample of the text layer; `franc-min` is used as the last resort so a
+ * scanned/metadata-less PDF can still be translated once it has selectable text.
+ */
+export const resolveBookLanguage = (book?: Book | null, fallbackText?: string | null): string => {
+  if (!book) return '';
+  const primary = normalizeLanguage(book.primaryLanguage);
+  if (primary) return primary;
+  const metadata = getMetadataLanguage(book);
+  if (metadata) return metadata;
+  if (fallbackText && fallbackText.trim().length >= 20) {
+    return normalizeLanguage(detectLanguage(fallbackText));
+  }
+  return '';
+};
+
+export const isTranslationAvailable = (
+  book?: Book | null,
+  targetLanguage?: string | null,
+  fallbackText?: string | null,
+) => {
+  if (!book) {
     return false;
   }
 
-  const primaryLanguage = book.primaryLanguage || '';
-  if (!primaryLanguage || primaryLanguage.toLowerCase() === 'und') {
+  const primaryLanguage = resolveBookLanguage(book, fallbackText);
+  if (!primaryLanguage) {
     return false;
   }
 
