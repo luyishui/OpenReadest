@@ -35,6 +35,14 @@ const activeRenderTasks = new WeakMap()
 // Generation counter per document to detect stale renders after async gaps
 const renderGenerations = new WeakMap()
 
+// Reuse the pdf.js TextLayer across zoom renders. Rebuilding it on every zoom
+// replaces every text node, which invalidates the Range objects the annotation
+// Overlayer holds, so highlights and an in-progress selection visibly drop out
+// or drift until something else re-adds them. `TextLayer.update()` re-applies
+// the new scale to the existing spans in place, keeping text-node identity (and
+// therefore CFI/offset anchors) stable.
+const textLayerCache = new WeakMap()
+
 // Set up panning and selection event handlers once per iframe document
 const setupPanningEvents = (doc) => {
     if (doc._readestEventsInitialized) return
@@ -260,14 +268,37 @@ const render = async (page, doc, zoom, pageColors) => {
     }
     canvasElement.replaceChildren(doc.adoptNode(canvas))
 
-    // Clear text layer before re-rendering to prevent DOM accumulation
+    // Reuse the rendered text layer when possible: its nodes are identical at
+    // any zoom (positions are percentages of the page, glyph size comes from
+    // --total-scale-factor), so only the scale-dependent layout needs updating.
     const container = doc.querySelector('.textLayer')
-    container.replaceChildren()
-    const textLayer = new pdfjsLib.TextLayer({
-        textContentSource: await page.streamTextContent(),
-        container, viewport: displayViewport,
-    })
-    await textLayer.render()
+    const cached = textLayerCache.get(doc)
+    let canReuse = cached
+        && cached.container === container
+        && typeof cached.textLayer?.update === 'function'
+        && Array.isArray(cached.textLayer.textDivs)
+        && cached.textLayer.textDivs.some(div => div.isConnected)
+    let textLayerRebuilt = false
+    if (canReuse) {
+        try {
+            cached.textLayer.update({ viewport: displayViewport })
+        } catch {
+            // A partially updated layer is worse than a fresh one; fall back to
+            // rebuilding below if the in-place update is not supported.
+            canReuse = false
+        }
+    }
+    if (!canReuse) {
+        // Clear text layer before re-rendering to prevent DOM accumulation
+        container.replaceChildren()
+        const textLayer = new pdfjsLib.TextLayer({
+            textContentSource: await page.streamTextContent(),
+            container, viewport: displayViewport,
+        })
+        await textLayer.render()
+        textLayerCache.set(doc, { textLayer, container })
+        textLayerRebuilt = true
+    }
 
     // Bail out if superseded after async text layer render
     if (renderGenerations.get(doc) !== generation) return
@@ -316,6 +347,8 @@ const render = async (page, doc, zoom, pageColors) => {
     await new pdfjsLib.AnnotationLayer({ page, viewport: displayViewport, div, linkService }).render({
         annotations: await page.getAnnotations(),
     })
+
+    return { textLayerRebuilt }
 }
 
 const renderPage = async (page, getImageBlob) => {

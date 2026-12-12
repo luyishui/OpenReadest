@@ -485,11 +485,14 @@ export class FixedLayout extends HTMLElement {
             if (onZoom) {
                 const p = onZoom({ doc: frame.iframe.contentDocument, scale, pageColors: this.#pageColors })
                 if (p?.then) {
-                    // onZoom (e.g. pdf.js) may rebuild the text layer DOM,
-                    // invalidating Range objects stored in the overlayer. After
-                    // the rebuild, re-emit create-overlayer so listeners can
-                    // re-anchor annotations against the fresh DOM.
-                    const refreshed = p.then(() => this.#refreshOverlayerForFrame(frame))
+                    // pdf.js reuses the text layer on zoom (updating its scale in
+                    // place), so ranges stored by annotations stay valid. The
+                    // overlayer only needs a rebuild when the text layer DOM was
+                    // actually re-created (e.g. the first render or a reload).
+                    const refreshed = p.then(result => {
+                        if (result?.textLayerRebuilt)
+                            return this.#refreshOverlayerForFrame(frame)
+                    })
                     renderPromises.push(refreshed)
                 }
             }
