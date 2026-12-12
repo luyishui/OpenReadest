@@ -24,6 +24,9 @@ export class EdgeTTSClient implements TTSClient {
   #edgeTTS: EdgeSpeechTTS | null = null;
   #audioElement: HTMLAudioElement | null = null;
   #isPlaying = false;
+  // A paused playback is only resumable while its buffered source is still
+  // attached. stopInternal() clears the source but keeps the element.
+  #hasPausedAudio = false;
   #pausedAt = 0;
   #startedAt = 0;
   #fadeCompensation: number | null = null;
@@ -262,6 +265,7 @@ export class EdgeTTSClient implements TTSClient {
     this.#pausedAt = this.#audioElement.currentTime - this.#startedAt;
     await this.#audioElement.pause();
     this.#isPlaying = false;
+    this.#hasPausedAudio = true;
     return true;
   }
 
@@ -281,12 +285,20 @@ export class EdgeTTSClient implements TTSClient {
   }
 
   async resume() {
-    if (this.#isPlaying || !this.#audioElement) return true;
+    if (this.#isPlaying) return true;
+    const audio = this.#audioElement;
+    // Never call play() without a paused source: stopInternal() detaches the
+    // source but retains the element, and browsers reject play() on it with
+    // NotSupportedError.
+    if (!audio || !this.#hasPausedAudio || !audio.getAttribute('src')) {
+      this.#hasPausedAudio = false;
+      return false;
+    }
     const fadeCompensation = this.#getFadeCompensation();
-    this.#audioElement.currentTime = Math.max(0, this.#audioElement.currentTime - fadeCompensation);
-    await this.#audioElement.play();
+    audio.currentTime = Math.max(0, audio.currentTime - fadeCompensation);
+    await audio.play();
     this.#isPlaying = true;
-    this.#startedAt = this.#audioElement.currentTime - this.#pausedAt;
+    this.#startedAt = audio.currentTime - this.#pausedAt;
     return true;
   }
 
@@ -297,6 +309,7 @@ export class EdgeTTSClient implements TTSClient {
   private async stopInternal() {
     this.#stopWordTracking();
     this.#isPlaying = false;
+    this.#hasPausedAudio = false;
     this.#pausedAt = 0;
     this.#startedAt = 0;
     if (this.#audioElement) {

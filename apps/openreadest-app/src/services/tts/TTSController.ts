@@ -832,9 +832,18 @@ export class TTSController extends EventTarget {
       return;
     }
     const tts = this.#getTts();
-    const ssml = this.state.includes('paused') ? tts?.resume() : tts?.start();
-    if (this.state.includes('paused')) {
-      this.resume();
+    const wasPaused = this.state.includes('paused');
+    const ssml = wasPaused ? tts?.resume() : tts?.start();
+    // `#speak()` stops the active client before speaking the new SSML, so
+    // resuming an audio client here only races that stop: on real browsers
+    // play() on an empty <audio> src rejects with NotSupportedError, or a
+    // pending play() is interrupted by the stop with AbortError. Both used to
+    // surface through error() and tear the reading session down.
+    // Speech synthesis is the exception: its paused flag survives cancel(),
+    // so clear just that flag without going through the audio clients.
+    if (wasPaused && this.ttsClient.name === 'web-speech') {
+      const synth = typeof window !== 'undefined' ? window.speechSynthesis : undefined;
+      if (synth?.paused) synth.resume();
     }
     this.#speak(ssml);
     this.preloadNextSSML();
