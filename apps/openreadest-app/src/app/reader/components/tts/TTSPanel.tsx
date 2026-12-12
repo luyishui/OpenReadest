@@ -8,6 +8,7 @@ import {
   MdAlarm,
   MdCheck,
   MdOutlineLyrics,
+  MdSettingsVoice,
 } from 'react-icons/md';
 import { TbChevronCompactDown, TbChevronCompactUp } from 'react-icons/tb';
 import { RiVoiceAiFill } from 'react-icons/ri';
@@ -37,6 +38,8 @@ type TTSPanelProps = {
   onSelectTimeout: (bookKey: string, value: number) => void;
   onToogleTTSBar: () => void;
   onShowLyrics: () => void;
+  onOpenVoiceSettings: () => void;
+  voiceRefreshKey: number;
   abLoop: ABLoopSnapshot;
   sentenceMode: boolean;
   onToggleSentenceMode: () => void;
@@ -134,6 +137,8 @@ const TTSPanel = ({
   onSelectTimeout,
   onToogleTTSBar,
   onShowLyrics,
+  onOpenVoiceSettings,
+  voiceRefreshKey,
   abLoop,
   sentenceMode,
   onToggleSentenceMode,
@@ -223,7 +228,7 @@ const TTSPanel = ({
     };
     fetchVoices();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ttsLang]);
+  }, [ttsLang, voiceRefreshKey]);
 
   const timeoutOptions = getTTSTimeoutOptions(_);
 
@@ -400,6 +405,15 @@ const TTSPanel = ({
             })}
           </ul>
         </div>
+
+        <button
+          onClick={onOpenVoiceSettings}
+          className='rounded-full p-1 transition-transform duration-200 hover:scale-105'
+          title={_('Custom Voice Service')}
+          aria-label={_('Custom Voice Service')}
+        >
+          <MdSettingsVoice size={iconSize32} />
+        </button>
 
         <button
           onClick={onShowLyrics}

@@ -31,6 +31,7 @@ import TTSPanel from './TTSPanel';
 import TTSIcon from './TTSIcon';
 import TTSBar from './TTSBar';
 import TTSLyricsView from './TTSLyricsView';
+import TTSByokSettings from './TTSByokSettings';
 
 const POPUP_WIDTH = 282;
 const POPUP_HEIGHT = 205;
@@ -70,6 +71,8 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
   const [showIndicator, setShowIndicator] = useState(false);
   const [showPanel, setShowPanel] = useState(false);
   const [showLyrics, setShowLyrics] = useState(false);
+  const [showByokSettings, setShowByokSettings] = useState(false);
+  const [voiceRefreshKey, setVoiceRefreshKey] = useState(0);
   const [sentenceMode, setSentenceMode] = useState(false);
   const [abLoopState, setAbLoopState] = useState<ABLoopSnapshot>(DEFAULT_AB_LOOP);
   const [showTTSBar, setShowTTSBar] = useState(() => !!viewSettings?.showTTSBar);
@@ -571,6 +574,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
       );
       controller = ttsController;
       ttsControllerRef.current = ttsController;
+      ttsController.setBookHash?.(bookData.book.hash);
       setTtsController(ttsController);
 
       await ttsController.init();
@@ -1060,6 +1064,11 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
               setShowPanel(false);
               setShowLyrics(true);
             }}
+            onOpenVoiceSettings={() => {
+              setShowPanel(false);
+              setShowByokSettings(true);
+            }}
+            voiceRefreshKey={voiceRefreshKey}
             abLoop={abLoopState}
             sentenceMode={sentenceMode}
             onToggleSentenceMode={handleToggleSentenceMode}
@@ -1081,6 +1090,12 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
         />
       )}
       {showLyrics && <TTSLyricsView bookKey={bookKey} onClose={() => setShowLyrics(false)} />}
+      <TTSByokSettings
+        open={showByokSettings}
+        controller={ttsController}
+        onClose={() => setShowByokSettings(false)}
+        onSaved={() => setVoiceRefreshKey((key) => key + 1)}
+      />
     </>
   );
 };

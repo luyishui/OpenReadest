@@ -13,6 +13,8 @@ import { TTSUtils } from './TTSUtils';
 import { TTSClient } from './TTSClient';
 import { ABLoopController, ABLoopSnapshot } from './abLoop';
 import { computeWordOffsets, getTextSubRange, TTSWordOffset } from './wordHighlight';
+import { TTSAudioCache, CacheChapterParams, CacheChapterResult } from './audioCache';
+import { OpenAICompatibleConfig, OpenAICompatibleTTSClient } from './OpenAICompatibleTTSClient';
 
 type TTSState =
   | 'stopped'
@@ -93,7 +95,11 @@ export class TTSController extends EventTarget {
   ttsWebVoices: TTSVoice[] = [];
   ttsEdgeVoices: TTSVoice[] = [];
   ttsNativeVoices: TTSVoice[] = [];
+  ttsOpenAIVoices: TTSVoice[] = [];
+  ttsOpenAIClient: OpenAICompatibleTTSClient | null = null;
+  readonly audioCache = new TTSAudioCache();
   ttsTargetLang: string = '';
+  #bookHash: string = '';
 
   options: TTSHighlightOptions = { style: 'highlight', color: 'gray' };
 
@@ -128,6 +134,20 @@ export class TTSController extends EventTarget {
       availableClients.push(this.ttsNativeClient);
       this.ttsNativeVoices = await this.ttsNativeClient.getAllVoices();
     }
+    this.ttsOpenAIClient = new OpenAICompatibleTTSClient(
+      this,
+      this.appService,
+      undefined,
+      this.audioCache,
+    );
+    if (await this.ttsOpenAIClient.init()) {
+      availableClients.push(this.ttsOpenAIClient);
+      this.ttsOpenAIVoices = await this.ttsOpenAIClient.getAllVoices();
+      this.ttsOpenAIClient.setCacheContext(this.#bookHash, Math.max(this.#ttsSectionIndex, 0));
+    } else {
+      await this.ttsOpenAIClient.shutdown().catch(() => {});
+      this.ttsOpenAIClient = null;
+    }
     if (await this.ttsWebClient.init()) {
       availableClients.push(this.ttsWebClient);
     }
@@ -143,6 +163,122 @@ export class TTSController extends EventTarget {
     }
     this.ttsWebVoices = await this.ttsWebClient.getAllVoices();
     this.ttsEdgeVoices = await this.ttsEdgeClient.getAllVoices();
+  }
+
+  setBookHash(bookHash: string) {
+    this.#bookHash = bookHash;
+    this.ttsOpenAIClient?.setCacheContext(bookHash, Math.max(this.#ttsSectionIndex, 0));
+  }
+
+  getOpenAICompatibleClient(): OpenAICompatibleTTSClient | null {
+    return this.ttsOpenAIClient;
+  }
+
+  async applyOpenAICompatibleConfig(config: OpenAICompatibleConfig | null): Promise<boolean> {
+    if (!config) {
+      this.ttsOpenAIClient?.clearConfig();
+      if (this.ttsOpenAIClient) {
+        await this.ttsOpenAIClient.shutdown().catch(() => {});
+      }
+      this.ttsOpenAIClient = null;
+      this.ttsOpenAIVoices = [];
+      if (this.ttsClient.name === 'openai-compatible') {
+        this.ttsClient = this.ttsWebClient.initialized ? this.ttsWebClient : this.ttsEdgeClient;
+      }
+      return false;
+    }
+
+    let client = this.ttsOpenAIClient;
+    if (!client) {
+      client = new OpenAICompatibleTTSClient(this, this.appService, config, this.audioCache);
+      this.ttsOpenAIClient = client;
+    } else {
+      client.setConfig(config);
+    }
+    const ok = await client.init();
+    if (!ok) {
+      this.ttsOpenAIVoices = [];
+      return false;
+    }
+    this.ttsOpenAIVoices = await client.getAllVoices();
+    client.setCacheContext(this.#bookHash, Math.max(this.#ttsSectionIndex, 0));
+    await client.setRate(this.ttsRate);
+    this.ttsClient = client;
+    TTSUtils.setPreferredClient(client.name);
+    return true;
+  }
+
+  async cacheCurrentChapter(
+    onProgress?: (completed: number, total: number) => void,
+    signal?: AbortSignal,
+  ): Promise<CacheChapterResult> {
+    const client = this.ttsOpenAIClient;
+    if (!client || this.ttsClient !== client) {
+      throw new Error('Custom OpenAI-compatible TTS is not selected');
+    }
+    // The controller's section follows playback; refresh it to the visible
+    // section when the user navigated while paused before opening the panel.
+    // While playing, keep the live TTS instance untouched.
+    if (this.state !== 'playing') await this.initViewTTS();
+    const lyrics = this.getLyrics();
+    if (!lyrics || lyrics.sentences.length === 0) {
+      throw new Error('No chapter text available to cache');
+    }
+    const sectionIndex = this.#ttsSectionIndex >= 0 ? this.#ttsSectionIndex : lyrics.sectionIndex;
+    client.setCacheContext(this.#bookHash, sectionIndex);
+    await client.setRate(this.ttsRate);
+    const tts = this.#getTts();
+    const entries = this.#lyricsCache?.entries;
+    if (!tts?.doc || !entries || entries.length === 0) {
+      throw new Error('No chapter text available to cache');
+    }
+    // Enumerate from an independent TTS instance over the same document so the
+    // cache texts go through the exact from(range) → preprocess → mark path
+    // used by sentence-scoped playback, without moving the playback cursor.
+    const { TTS } = await import('foliate-js/tts.js');
+    const cacheTts = new TTS(tts.doc, textWalker, this.#getNodeFilter(), () => {}, 'sentence');
+    const texts: string[] = [];
+    for (const entry of entries) {
+      texts.push(await this.#prepareTextForCache(entry, cacheTts));
+    }
+    const params: CacheChapterParams = {
+      bookHash: this.#bookHash || 'unknown',
+      sectionIndex,
+      voiceId: client.getVoiceId(),
+      rate: client.getRate(),
+      texts,
+      synthesize: (text, childSignal) => client.synthesize(text, childSignal),
+      onProgress,
+      signal,
+    };
+    return this.audioCache.cacheChapter(params);
+  }
+
+  /**
+   * Generate the exact first-mark text playback would synthesize for this
+   * sentence, including em-dash/ellipsis rewrites, language filtering and
+   * proofread/TTS preprocessing. The independent TTS instance keeps the live
+   * playback cursor untouched.
+   */
+  async #prepareTextForCache(
+    entry: TTSLyricEntry,
+    tts: NonNullable<FoliateView['tts']>,
+  ): Promise<string> {
+    const ssml = tts.from(entry.range);
+    if (!ssml) return entry.text;
+    const processed = await this.#preprocessSSML(ssml);
+    if (!processed) return entry.text;
+    const { plainText, marks } = parseSSMLMarks(processed);
+    const prepared = (marks[0]?.text ?? plainText).trim().replace(/\s+/g, ' ');
+    return prepared || entry.text;
+  }
+
+  async getAudioCacheStats() {
+    return this.audioCache.getStats();
+  }
+
+  async clearAudioCache() {
+    await this.audioCache.clear();
   }
 
   #getTts(): FoliateView['tts'] {
@@ -335,6 +471,7 @@ export class TTSController extends EventTarget {
     if (previousLoopState !== 'idle' && this.abLoop.state === 'idle') {
       this.#dispatchABLoopChange();
     }
+    this.ttsOpenAIClient?.setCacheContext(this.#bookHash, sectionIndex);
 
     if (!doc) {
       const content = this.#getPrimaryContent();
@@ -789,6 +926,7 @@ export class TTSController extends EventTarget {
     if (this.ttsEdgeClient.initialized) this.ttsEdgeClient.setPrimaryLang(lang);
     if (this.ttsWebClient.initialized) this.ttsWebClient.setPrimaryLang(lang);
     if (this.ttsNativeClient?.initialized) this.ttsNativeClient?.setPrimaryLang(lang);
+    if (this.ttsOpenAIClient?.initialized) this.ttsOpenAIClient.setPrimaryLang(lang);
   }
 
   async setRate(rate: number) {
@@ -801,8 +939,14 @@ export class TTSController extends EventTarget {
     const ttsWebVoices = await this.ttsWebClient.getVoices(lang);
     const ttsEdgeVoices = await this.ttsEdgeClient.getVoices(lang);
     const ttsNativeVoices = (await this.ttsNativeClient?.getVoices(lang)) ?? [];
+    const ttsOpenAIVoices = (await this.ttsOpenAIClient?.getVoices(lang)) ?? [];
 
-    const voicesGroups = [...ttsNativeVoices, ...ttsEdgeVoices, ...ttsWebVoices];
+    const voicesGroups = [
+      ...ttsOpenAIVoices,
+      ...ttsNativeVoices,
+      ...ttsEdgeVoices,
+      ...ttsWebVoices,
+    ];
     return voicesGroups;
   }
 
@@ -814,6 +958,9 @@ export class TTSController extends EventTarget {
     const useNativeTTS = !!this.ttsNativeVoices.find(
       (voice) => (voiceId === '' || voice.id === voiceId) && !voice.disabled,
     );
+    const useOpenAITTS = !!this.ttsOpenAIVoices.find(
+      (voice) => (voiceId === '' || voice.id === voiceId) && !voice.disabled,
+    );
     if (useEdgeTTS) {
       this.ttsClient = this.ttsEdgeClient;
       await this.ttsClient.setRate(this.ttsRate);
@@ -822,6 +969,12 @@ export class TTSController extends EventTarget {
         throw new Error('Native TTS client is not available');
       }
       this.ttsClient = this.ttsNativeClient;
+      await this.ttsClient.setRate(this.ttsRate);
+    } else if (useOpenAITTS) {
+      if (!this.ttsOpenAIClient) {
+        throw new Error('OpenAI-compatible TTS client is not available');
+      }
+      this.ttsClient = this.ttsOpenAIClient;
       await this.ttsClient.setRate(this.ttsRate);
     } else {
       this.ttsClient = this.ttsWebClient;
@@ -920,6 +1073,9 @@ export class TTSController extends EventTarget {
     }
     if (this.ttsNativeClient?.initialized) {
       await this.ttsNativeClient.shutdown();
+    }
+    if (this.ttsOpenAIClient?.initialized) {
+      await this.ttsOpenAIClient.shutdown();
     }
   }
 }
