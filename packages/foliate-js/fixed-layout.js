@@ -162,6 +162,12 @@ export const computeSpreadInlineMargins = (portrait) => portrait
         right: { marginInlineStart: '', marginInlineEnd: 'auto' },
     }
 
+// Share the horizontal-lock policy with the page iframe's pointer panning.
+// Called by the fixed-layout setter and by every new frame's load callback.
+export const applyHorizontalScrollLockToDocument = (doc, locked) => {
+    doc?.documentElement?.classList.toggle('horizontal-scroll-locked', !!locked)
+}
+
 // Align the SVG overlayer's coord system with the iframe's unscaled content.
 // When the iframe is visually scaled via CSS transform (non-PDF path),
 // getClientRects() inside the iframe returns positions in the iframe's native
@@ -324,6 +330,15 @@ export class FixedLayout extends HTMLElement {
         :host([flow="scrolled"]) .scroll-page {
             touch-action: pan-x pan-y;
         }
+        /* A per-page touch-action would otherwise override the host's pan-y
+           when horizontal panning is locked on a zoomed PDF. */
+        :host([horizontal-scroll-locked]) {
+            overflow-x: hidden;
+            touch-action: pan-y;
+        }
+        :host([horizontal-scroll-locked]) .scroll-page {
+            touch-action: pan-y;
+        }
         :host([flow="scrolled"]) .scroll-container {
             display: flex;
             flex-direction: column;
@@ -390,6 +405,9 @@ export class FixedLayout extends HTMLElement {
             }
         }
     }
+    #applyHorizontalScrollLock(doc) {
+        applyHorizontalScrollLockToDocument(doc, this.#horizontalScrollLocked)
+    }
     async #createFrame({ index, src: srcOption, detached = false }) {
         const srcOptionIsString = typeof srcOption === 'string'
         const src = srcOptionIsString ? srcOption : srcOption?.src
@@ -425,6 +443,7 @@ export class FixedLayout extends HTMLElement {
             iframe.addEventListener('load', () => {
                 const doc = iframe.contentDocument
                 iframe.dataset.sectionIndex = index
+                this.#applyHorizontalScrollLock(doc)
                 this.dispatchEvent(new CustomEvent('load', { detail: { doc, index } }))
                 const { width, height } = getViewport(doc, this.defaultViewport)
                 resolve({
@@ -873,6 +892,7 @@ export class FixedLayout extends HTMLElement {
             iframe.addEventListener('load', () => {
                 const doc = iframe.contentDocument
                 iframe.dataset.sectionIndex = pageData.index
+                this.#applyHorizontalScrollLock(doc)
                 this.dispatchEvent(new CustomEvent('load', { detail: { doc, index: pageData.index } }))
                 const { width, height } = getViewport(doc, this.defaultViewport)
                 resolve({
@@ -1208,15 +1228,17 @@ export class FixedLayout extends HTMLElement {
      */
     set horizontalScrollLocked(value) {
         const locked = !!value
-        if (this.#horizontalScrollLocked === locked) return
-        this.#horizontalScrollLocked = locked
-        this.style.overflowX = locked ? 'hidden' : ''
-        this.style.touchAction = locked ? 'pan-y' : ''
-        // PDF's inner panning handler lives in the page iframe; give it the
-        // same policy for pages that are already loaded. Newly loaded pages can
-        // be refreshed by re-applying the property from the controller.
+        this.toggleAttribute('horizontal-scroll-locked', locked)
+        if (this.#horizontalScrollLocked !== locked) {
+            this.#horizontalScrollLocked = locked
+            this.style.overflowX = locked ? 'hidden' : ''
+            this.style.touchAction = locked ? 'pan-y' : ''
+        }
+        // Always (re)apply the class to loaded documents, even when the host
+        // value did not change: pages can have finished loading since the last
+        // call, and `#createFrame`/`#createScrollFrame` also apply it on load.
         for (const content of this.getContents()) {
-            content.doc?.documentElement?.classList.toggle('horizontal-scroll-locked', locked)
+            this.#applyHorizontalScrollLock(content.doc)
         }
     }
     get isOverflowX() {

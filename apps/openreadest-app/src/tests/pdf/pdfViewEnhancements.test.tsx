@@ -20,6 +20,7 @@ import {
 import { PdfThumbnailsPanel } from '@/app/reader/components/pdf/PdfThumbnailsPanel';
 import { PdfZoomLockToggle } from '@/app/reader/components/pdf/PdfZoomLockToggle';
 import { shouldLockPdfHorizontalScroll } from '@/app/reader/components/pdf/pdfZoomLock';
+import { applyHorizontalScrollLockToDocument } from 'foliate-js/fixed-layout.js';
 import { applyFixedlayoutStyles } from '@/utils/style';
 import type { ViewSettings } from '@/types/book';
 
@@ -265,7 +266,22 @@ describe('PDF zoom horizontal lock', () => {
   it('locks above 100% or when the user asks', () => {
     expect(shouldLockPdfHorizontalScroll(100)).toBe(false);
     expect(shouldLockPdfHorizontalScroll(101)).toBe(true);
+    expect(shouldLockPdfHorizontalScroll(150, null)).toBe(true);
     expect(shouldLockPdfHorizontalScroll(100, true)).toBe(true);
+  });
+
+  it('lets the user explicitly unlock while zoomed in', () => {
+    expect(shouldLockPdfHorizontalScroll(150, false)).toBe(false);
+    expect(shouldLockPdfHorizontalScroll(100, false)).toBe(false);
+  });
+
+  it('propagates the lock class to newly loaded page documents', () => {
+    const doc = document.implementation.createHTMLDocument('pdf');
+    applyHorizontalScrollLockToDocument(doc, true);
+    expect(doc.documentElement.classList.contains('horizontal-scroll-locked')).toBe(true);
+    applyHorizontalScrollLockToDocument(doc, false);
+    expect(doc.documentElement.classList.contains('horizontal-scroll-locked')).toBe(false);
+    expect(() => applyHorizontalScrollLockToDocument(null, true)).not.toThrow();
   });
 
   it('hides the toggle until the PDF is zoomed and toggles state', () => {
@@ -283,6 +299,8 @@ describe('PDF zoom horizontal lock', () => {
 
     rerender(<PdfZoomLockToggle zoomLevel={150} locked onToggle={onToggle} />);
     expect(screen.getByTestId('pdf-zoom-lock-toggle').getAttribute('aria-pressed')).toBe('true');
+    fireEvent.click(screen.getByTestId('pdf-zoom-lock-toggle'));
+    expect(onToggle).toHaveBeenLastCalledWith(false);
   });
 });
 

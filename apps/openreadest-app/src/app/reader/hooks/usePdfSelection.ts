@@ -20,6 +20,7 @@ import {
   addPdfBookNoteHighlights,
   PdfHighlightOptions,
   PdfHighlightView,
+  PDF_SELECTION_RECT_HIGHLIGHT_LAYER_CLASS,
   clearPdfRectHighlights,
   renderPdfRectHighlights,
 } from '../utils/pdfTextHighlight';
@@ -164,6 +165,28 @@ export const usePdfSelection = (bookKey: string) => {
               : buildPageSegment(index, doc, caret, existing.endOffset);
         }
       } else if (index > lastIndex) {
+        // Extend the anchor page through its remaining text before moving on;
+        // a local selection on the last page must not drop its unselected tail.
+        const lastSegment = current.segments[current.segments.length - 1];
+        const lastContent = lastSegment
+          ? getLoadedContents().find((item) => item.index === lastSegment.index)
+          : undefined;
+        if (lastSegment && lastContent?.doc) {
+          const anchorEnd = getPdfTextLayerLength(lastContent.doc);
+          if (anchorEnd > lastSegment.endOffset) {
+            const anchor = buildPageSegment(
+              lastSegment.index,
+              lastContent.doc,
+              lastSegment.startOffset,
+              anchorEnd,
+            );
+            if (anchor) {
+              const anchorIndex = segments.findIndex((item) => item.index === lastSegment.index);
+              if (anchorIndex >= 0) segments[anchorIndex] = anchor;
+              else segments.push(anchor);
+            }
+          }
+        }
         // Forward selection: fill any skipped loaded pages completely, then
         // select the target page from its start to the caret.
         for (let page = lastIndex + 1; page < index; page++) {
@@ -178,6 +201,24 @@ export const usePdfSelection = (bookKey: string) => {
         const start = 0;
         if (end > start) segment = buildPageSegment(index, doc, start, end);
       } else {
+        // Extend the anchor page back to its start before moving backwards.
+        const firstSegment = current.segments[0];
+        const firstContent = firstSegment
+          ? getLoadedContents().find((item) => item.index === firstSegment.index)
+          : undefined;
+        if (firstSegment && firstContent?.doc && firstSegment.startOffset > 0) {
+          const anchor = buildPageSegment(
+            firstSegment.index,
+            firstContent.doc,
+            0,
+            firstSegment.endOffset,
+          );
+          if (anchor) {
+            const anchorIndex = segments.findIndex((item) => item.index === firstSegment.index);
+            if (anchorIndex >= 0) segments[anchorIndex] = anchor;
+            else segments.push(anchor);
+          }
+        }
         // Backward selection: fill skipped loaded pages, then select from the
         // caret to the end of the target page.
         for (let page = index + 1; page < firstIndex; page++) {
@@ -218,10 +259,14 @@ export const usePdfSelection = (bookKey: string) => {
       if (target) {
         for (const segment of target.segments) {
           const content = contents.find((item) => item.index === segment.index);
-          if (content?.doc) clearPdfRectHighlights(content.doc);
+          if (content?.doc) {
+            clearPdfRectHighlights(content.doc, PDF_SELECTION_RECT_HIGHLIGHT_LAYER_CLASS);
+          }
         }
       } else {
-        for (const doc of rectHighlightDocsRef.current) clearPdfRectHighlights(doc);
+        for (const doc of rectHighlightDocsRef.current) {
+          clearPdfRectHighlights(doc, PDF_SELECTION_RECT_HIGHLIGHT_LAYER_CLASS);
+        }
         rectHighlightDocsRef.current.clear();
       }
     },
@@ -262,7 +307,11 @@ export const usePdfSelection = (bookKey: string) => {
           highlightKeysRef.current.add(key);
         } else if (segment.rects.length) {
           // The text layer changed under us; geometry still renders at any zoom.
-          renderPdfRectHighlights(content.doc, [{ id: key, pdfRects: segment.rects }], { color });
+          // Use the selection-only layer so persisted note rects stay intact.
+          renderPdfRectHighlights(content.doc, [{ id: key, pdfRects: segment.rects }], {
+            color,
+            layerClass: PDF_SELECTION_RECT_HIGHLIGHT_LAYER_CLASS,
+          });
           rectHighlightDocsRef.current.add(content.doc);
         }
       }

@@ -5,6 +5,7 @@ import {
   clearPdfRectHighlights,
   ensurePdfRectHighlightLayer,
   PDF_RECT_HIGHLIGHT_LAYER_CLASS,
+  PDF_SELECTION_RECT_HIGHLIGHT_LAYER_CLASS,
   renderPdfRectHighlights,
 } from '@/app/reader/utils/pdfTextHighlight';
 
@@ -79,6 +80,34 @@ describe('pdfTextHighlight rect fallback', () => {
     expect(clearPdfRectHighlights(doc)).toBe(1);
     expect(doc.querySelector(`.${PDF_RECT_HIGHLIGHT_LAYER_CLASS}`)).toBeNull();
     expect(clearPdfRectHighlights(doc)).toBe(0);
+  });
+
+  it('keeps persisted-note and transient-selection layers independent', () => {
+    const doc = createPdfDoc();
+    renderPdfRectHighlights(doc, [
+      { id: 'persisted', pdfRects: [{ x: 0.1, y: 0.1, width: 0.2, height: 0.05 }] },
+    ]);
+    renderPdfRectHighlights(
+      doc,
+      [{ id: 'selection', pdfRects: [{ x: 0.5, y: 0.5, width: 0.1, height: 0.1 }] }],
+      { layerClass: PDF_SELECTION_RECT_HIGHLIGHT_LAYER_CLASS },
+    );
+
+    const persisted = doc.querySelector<HTMLElement>(`.${PDF_RECT_HIGHLIGHT_LAYER_CLASS}`);
+    const selection = doc.querySelector<HTMLElement>(
+      `.${PDF_SELECTION_RECT_HIGHLIGHT_LAYER_CLASS}`,
+    );
+    expect(persisted).not.toBeNull();
+    expect(selection).not.toBeNull();
+    expect(persisted!.children).toHaveLength(1);
+    expect(selection!.children).toHaveLength(1);
+
+    expect(clearPdfRectHighlights(doc, PDF_SELECTION_RECT_HIGHLIGHT_LAYER_CLASS)).toBe(1);
+    expect(doc.querySelector(`.${PDF_SELECTION_RECT_HIGHLIGHT_LAYER_CLASS}`)).toBeNull();
+    expect(doc.querySelector(`.${PDF_RECT_HIGHLIGHT_LAYER_CLASS}`)).not.toBeNull();
+
+    expect(clearPdfRectHighlights(doc)).toBe(1);
+    expect(doc.querySelector(`.${PDF_RECT_HIGHLIGHT_LAYER_CLASS}`)).toBeNull();
   });
 });
 

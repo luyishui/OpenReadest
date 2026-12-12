@@ -13,6 +13,8 @@ import { BookNote, PdfHighlightRect } from '@/types/book';
  */
 
 export const PDF_RECT_HIGHLIGHT_LAYER_CLASS = 'pdf-rect-highlight-layer';
+/** Transient selection fallbacks must not touch persisted-note rect layers. */
+export const PDF_SELECTION_RECT_HIGHLIGHT_LAYER_CLASS = 'pdf-selection-rect-highlight-layer';
 
 export interface PdfRectHighlightNote {
   id?: string;
@@ -47,6 +49,12 @@ export interface PdfHighlightView {
 
 export interface PdfHighlightOptions {
   color?: string;
+  /**
+   * Layer class to draw into. Persisted notes keep the default class; the live
+   * selection uses `PDF_SELECTION_RECT_HIGHLIGHT_LAYER_CLASS` so its redraw/
+   * clear cannot erase restored note rects.
+   */
+  layerClass?: string;
 }
 
 export interface PdfHighlightDrawResult {
@@ -56,11 +64,14 @@ export interface PdfHighlightDrawResult {
   fallback: number;
 }
 
-export const ensurePdfRectHighlightLayer = (doc: Document): HTMLElement => {
-  const existing = doc.querySelector<HTMLElement>(`.${PDF_RECT_HIGHLIGHT_LAYER_CLASS}`);
+export const ensurePdfRectHighlightLayer = (
+  doc: Document,
+  layerClass: string = PDF_RECT_HIGHLIGHT_LAYER_CLASS,
+): HTMLElement => {
+  const existing = doc.querySelector<HTMLElement>(`.${layerClass}`);
   if (existing) return existing;
   const layer = doc.createElement('div');
-  layer.className = PDF_RECT_HIGHLIGHT_LAYER_CLASS;
+  layer.className = layerClass;
   Object.assign(layer.style, {
     position: 'absolute',
     inset: '0',
@@ -83,7 +94,8 @@ export const renderPdfRectHighlights = (
   notes: readonly PdfRectHighlightNote[],
   options: PdfHighlightOptions = {},
 ): number => {
-  const layer = ensurePdfRectHighlightLayer(doc);
+  const layerClass = options.layerClass ?? PDF_RECT_HIGHLIGHT_LAYER_CLASS;
+  const layer = ensurePdfRectHighlightLayer(doc, layerClass);
   layer.replaceChildren();
   const color = options.color ?? '#ffd400';
   let count = 0;
@@ -110,9 +122,12 @@ export const renderPdfRectHighlights = (
   return count;
 };
 
-/** Remove every PDF rect highlight layer from a page document. */
-export const clearPdfRectHighlights = (doc: Document): number => {
-  const layers = doc.querySelectorAll<HTMLElement>(`.${PDF_RECT_HIGHLIGHT_LAYER_CLASS}`);
+/** Remove PDF rect highlight layers from a page. Defaults to persisted notes. */
+export const clearPdfRectHighlights = (
+  doc: Document,
+  layerClass: string = PDF_RECT_HIGHLIGHT_LAYER_CLASS,
+): number => {
+  const layers = doc.querySelectorAll<HTMLElement>(`.${layerClass}`);
   layers.forEach((layer) => layer.remove());
   return layers.length;
 };
