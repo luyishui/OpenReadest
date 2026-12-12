@@ -179,15 +179,63 @@ describe('OpenAICompatibleTTSClient', () => {
 
     expect(await controller.applyOpenAICompatibleConfig(CONFIG)).toBe(true);
     expect(stop).toHaveBeenCalledTimes(1);
+    expect(controller.state).toBe('setvoice-paused');
     const client = controller.getOpenAICompatibleClient();
     expect(client).not.toBeNull();
+    expect(controller.ttsClient.name).toBe('openai-compatible');
     const byokStop = vi.spyOn(client!, 'stop');
 
     await controller.applyOpenAICompatibleConfig(null);
     expect(stop).toHaveBeenCalledTimes(1);
     // One stop before the swap and one from the client's shutdown.
     expect(byokStop).toHaveBeenCalledTimes(2);
+    expect(controller.state).toBe('setvoice-paused');
+    expect(controller.ttsClient.name).toBe('edge-tts');
     expect(TTSUtils.getPreferredClient()).not.toBe('openai-compatible');
+    await controller.shutdown();
+  });
+
+  it('starts playback with the newly enabled BYOK client', async () => {
+    const doc = document.implementation.createHTMLDocument('byok-start');
+    doc.body.innerHTML = '<p>First sentence. Second sentence.</p>';
+    const controller = new TTSController(null, makeView(doc));
+    controller.setBookHash('book-hash');
+    await controller.initViewTTS();
+    expect(await controller.applyOpenAICompatibleConfig(CONFIG)).toBe(true);
+    controller.getLyrics();
+    controller.setSentenceBySentence(true);
+
+    const fetchMock = vi.fn(async () => audioResponse());
+    vi.stubGlobal('fetch', fetchMock);
+    class FakeAudio {
+      onended: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      src = '';
+      preload = '';
+      playbackRate = 1;
+      pause() {}
+      removeAttribute() {}
+      play() {
+        queueMicrotask(() => this.onended?.());
+        return Promise.resolve();
+      }
+    }
+    vi.stubGlobal('Audio', FakeAudio);
+    const originalCreateObjectUrl = URL.createObjectURL;
+    const originalRevokeObjectUrl = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => 'blob:fake-audio');
+    URL.revokeObjectURL = vi.fn();
+    try {
+      await controller.start();
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
+      await vi.waitFor(() => expect(controller.state).toBe('stop-paused'));
+      const firstCall = fetchMock.mock.calls[0] as unknown as [string] | undefined;
+      expect(firstCall?.[0]).toBe(CONFIG.baseUrl);
+      expect(controller.getOpenAICompatibleClient()?.getVoiceId()).toBe(CONFIG.voice);
+    } finally {
+      URL.createObjectURL = originalCreateObjectUrl;
+      URL.revokeObjectURL = originalRevokeObjectUrl;
+    }
     await controller.shutdown();
   });
 

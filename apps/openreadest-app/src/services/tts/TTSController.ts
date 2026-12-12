@@ -178,42 +178,48 @@ export class TTSController extends EventTarget {
     // Never swap the active client under a live speak generator.
     await this.stop();
 
-    if (!config) {
-      this.ttsOpenAIClient?.clearConfig();
-      if (this.ttsOpenAIClient) {
-        await this.ttsOpenAIClient.shutdown().catch(() => {});
+    try {
+      if (!config) {
+        this.ttsOpenAIClient?.clearConfig();
+        if (this.ttsOpenAIClient) {
+          await this.ttsOpenAIClient.shutdown().catch(() => {});
+        }
+        this.ttsOpenAIClient = null;
+        this.ttsOpenAIVoices = [];
+        const fallback = this.ttsWebClient.initialized ? this.ttsWebClient : this.ttsEdgeClient;
+        if (this.ttsClient.name === 'openai-compatible') {
+          this.ttsClient = fallback;
+        }
+        if (TTSUtils.getPreferredClient() === 'openai-compatible') {
+          TTSUtils.setPreferredClient(fallback.name);
+        }
+        return false;
       }
-      this.ttsOpenAIClient = null;
-      this.ttsOpenAIVoices = [];
-      const fallback = this.ttsWebClient.initialized ? this.ttsWebClient : this.ttsEdgeClient;
-      if (this.ttsClient.name === 'openai-compatible') {
-        this.ttsClient = fallback;
-      }
-      if (TTSUtils.getPreferredClient() === 'openai-compatible') {
-        TTSUtils.setPreferredClient(fallback.name);
-      }
-      return false;
-    }
 
-    let client = this.ttsOpenAIClient;
-    if (!client) {
-      client = new OpenAICompatibleTTSClient(this, this.appService, config, this.audioCache);
-      this.ttsOpenAIClient = client;
-    } else {
-      client.clearAudioUrls();
-      client.setConfig(config);
+      let client = this.ttsOpenAIClient;
+      if (!client) {
+        client = new OpenAICompatibleTTSClient(this, this.appService, config, this.audioCache);
+        this.ttsOpenAIClient = client;
+      } else {
+        client.clearAudioUrls();
+        client.setConfig(config);
+      }
+      const ok = await client.init();
+      if (!ok) {
+        this.ttsOpenAIVoices = [];
+        return false;
+      }
+      this.ttsOpenAIVoices = await client.getAllVoices();
+      client.setCacheContext(this.#bookHash, Math.max(this.#ttsSectionIndex, 0));
+      await client.setRate(this.ttsRate);
+      this.ttsClient = client;
+      TTSUtils.setPreferredClient(client.name);
+      return true;
+    } finally {
+      // Leave a resumable cursor instead of a terminal 'stopped' state so the
+      // reader Play button can start playback with the newly selected client.
+      this.state = 'setvoice-paused';
     }
-    const ok = await client.init();
-    if (!ok) {
-      this.ttsOpenAIVoices = [];
-      return false;
-    }
-    this.ttsOpenAIVoices = await client.getAllVoices();
-    client.setCacheContext(this.#bookHash, Math.max(this.#ttsSectionIndex, 0));
-    await client.setRate(this.ttsRate);
-    this.ttsClient = client;
-    TTSUtils.setPreferredClient(client.name);
-    return true;
   }
 
   async cacheCurrentChapter(

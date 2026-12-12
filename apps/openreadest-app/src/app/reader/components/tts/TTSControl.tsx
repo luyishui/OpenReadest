@@ -741,11 +741,11 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
       setIsPlaying(false);
       setIsPaused(true);
       await ttsController.pause();
-    } else if (isPaused) {
+    } else {
+      // Covers paused, stop-paused, forward/backward/setvoice-paused and a
+      // config-swap 'stopped' state alike: any non-playing state must resume.
       setIsPlaying(true);
       setIsPaused(false);
-      // start for forward/backward/setvoice-paused
-      // set rate don't pause the tts
       if (ttsController.state === 'paused') {
         await ttsController.resume();
       } else {
@@ -761,7 +761,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
         mediaSession.playbackState = isPlaying ? 'paused' : 'playing';
       }
     }
-  }, [isPlaying, isPaused]);
+  }, [isPlaying]);
 
   const handleBackward = useCallback(async (byMark = false) => {
     const ttsController = ttsControllerRef.current;
@@ -1066,6 +1066,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
       {(showPanel || (showIndicator && showIndicatorWithinTimeout)) && (
         <div
           ref={iconRef}
+          data-paused={isPaused}
           className={clsx(
             'absolute h-12 w-12',
             'transition-transform duration-300',

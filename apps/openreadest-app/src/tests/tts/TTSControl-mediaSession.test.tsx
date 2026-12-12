@@ -173,6 +173,7 @@ interface FakeController extends EventTarget {
   state: string;
   pause: Mock<() => Promise<void>>;
   resume: Mock<() => Promise<void>>;
+  start: Mock<() => Promise<void>>;
   speak: Mock<(ssml: string, oneTime?: boolean) => Promise<void>>;
   shutdown: Mock<() => Promise<void>>;
 }
@@ -437,6 +438,48 @@ describe('TTSControl media session lifecycle', () => {
       fireEvent.click(screen.getByTestId('toggle-play'));
     });
     expect(controller.pause).toHaveBeenCalledTimes(1);
+  });
+
+  it('starts playback after a BYOK config swap leaves a resumable state', async () => {
+    render(<TTSControl bookKey={KEY} gridInsets={insets} />);
+    await speak();
+    const controller = lastController();
+
+    await act(async () => {
+      controller.state = 'setvoice-paused';
+      controller.dispatchEvent(
+        new CustomEvent('tts-state-change', { detail: { state: 'setvoice-paused' } }),
+      );
+    });
+    expect(screen.getByTestId('tts-icon').getAttribute('data-playing')).toBe('false');
+    expect(useTtsPlayerStore.getState().session?.status).toBe('paused');
+
+    fireEvent.click(screen.getByTestId('tts-icon'));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('toggle-play'));
+    });
+    expect(controller.start).toHaveBeenCalledTimes(1);
+    expect(controller.resume).not.toHaveBeenCalled();
+
+    await act(async () => {
+      controller.state = 'stopped';
+      controller.dispatchEvent(
+        new CustomEvent('tts-state-change', { detail: { state: 'stopped' } }),
+      );
+    });
+    expect(screen.getByTestId('tts-icon').getAttribute('data-playing')).toBe('false');
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('toggle-play'));
+    });
+    expect(controller.start).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      controller.state = 'playing';
+      controller.dispatchEvent(
+        new CustomEvent('tts-state-change', { detail: { state: 'playing' } }),
+      );
+    });
+    expect(useTtsPlayerStore.getState().session?.status).toBe('playing');
   });
 
   it('shows a sanitized error toast and stops on tts-error', async () => {
