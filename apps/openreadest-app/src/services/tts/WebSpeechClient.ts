@@ -228,16 +228,19 @@ export class WebSpeechClient implements TTSClient {
   }
 
   async pause() {
+    if (!this.#synth) return false;
     this.#synth.pause();
     return true;
   }
 
   async resume() {
+    if (!this.#synth) return false;
     this.#synth.resume();
     return true;
   }
 
   async stop() {
+    if (!this.#synth) return;
     this.#synth.cancel();
   }
 

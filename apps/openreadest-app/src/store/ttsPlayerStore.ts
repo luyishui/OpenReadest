@@ -83,6 +83,7 @@ type ControllerListeners = {
   onState: (event: Event) => void;
   onMark: () => void;
   onEnd: () => void;
+  onError: () => void;
 };
 
 let controllerListeners: ControllerListeners | null = null;
@@ -100,10 +101,11 @@ const sentenceAt = (session: TTSPlayerSession | null): string => {
 
 const unsubscribeController = () => {
   if (!controllerListeners) return;
-  const { controller, onState, onMark, onEnd } = controllerListeners;
+  const { controller, onState, onMark, onEnd, onError } = controllerListeners;
   controller.removeEventListener('tts-state-change', onState);
   controller.removeEventListener('tts-speak-mark', onMark);
   controller.removeEventListener('tts-end', onEnd);
+  controller.removeEventListener('tts-error', onError);
   controllerListeners = null;
 };
 
@@ -206,10 +208,24 @@ const subscribeController = (controller: TTSController) => {
     }
   };
 
+  const onError = () => {
+    const state = useTtsPlayerStore.getState();
+    const session = state.session;
+    if (!session || session.controller !== controller) return;
+    if (session.detached || !state.attachedReaderBookKey) {
+      void state.stop();
+    } else {
+      // The mounted reader's tts-error handler owns shutdown/media release.
+      unsubscribeController();
+      useTtsPlayerStore.setState({ session: null, attachedReaderBookKey: null });
+    }
+  };
+
   controller.addEventListener('tts-state-change', onState);
   controller.addEventListener('tts-speak-mark', onMark);
   controller.addEventListener('tts-end', onEnd);
-  controllerListeners = { controller, onState, onMark, onEnd };
+  controller.addEventListener('tts-error', onError);
+  controllerListeners = { controller, onState, onMark, onEnd, onError };
 };
 
 export const useTtsPlayerStore = create<TTSPlayerState>((set, get) => ({

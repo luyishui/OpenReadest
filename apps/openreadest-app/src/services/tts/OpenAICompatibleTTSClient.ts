@@ -176,6 +176,13 @@ export class OpenAICompatibleTTSClient implements TTSClient {
     return this.#audioCache;
   }
 
+  clearAudioUrls(): void {
+    for (const url of this.#audioUrls.values()) {
+      URL.revokeObjectURL(url);
+    }
+    this.#audioUrls.clear();
+  }
+
   #cacheKey(text: string): string {
     return TTSAudioCache.buildKey({
       bookHash: this.#bookHash,
@@ -263,18 +270,27 @@ export class OpenAICompatibleTTSClient implements TTSClient {
    */
   async synthesize(text: string, signal?: AbortSignal): Promise<Blob> {
     const key = this.#cacheKey(text);
-    const cached = await this.#audioCache.getAudio(key);
+    let cached: Blob | null = null;
+    try {
+      cached = await this.#audioCache.getAudio(key);
+    } catch {
+      // Storage unavailable: treat as a miss and keep playback working.
+    }
     if (cached) return cached;
 
     const blob = await this.#fetchAudio(text, signal);
     const config = this.#requireConfig();
-    await this.#audioCache.putAudio(key, blob, {
-      bookHash: this.#bookHash,
-      sectionIndex: this.#sectionIndex,
-      voiceId: this.#currentVoiceId || config.voice,
-      rate: this.#rate,
-      textHash: key.split('|').at(-1) ?? '',
-    });
+    try {
+      await this.#audioCache.putAudio(key, blob, {
+        bookHash: this.#bookHash,
+        sectionIndex: this.#sectionIndex,
+        voiceId: this.#currentVoiceId || config.voice,
+        rate: this.#rate,
+        textHash: key.split('|').at(-1) ?? '',
+      });
+    } catch (error) {
+      console.warn('Failed to persist TTS audio cache:', this.#sanitize(error).message);
+    }
     return blob;
   }
 
@@ -493,10 +509,7 @@ export class OpenAICompatibleTTSClient implements TTSClient {
   async shutdown(): Promise<void> {
     this.initialized = false;
     await this.stop();
-    for (const url of this.#audioUrls.values()) {
-      URL.revokeObjectURL(url);
-    }
-    this.#audioUrls.clear();
+    this.clearAudioUrls();
     this.#audioElement = null;
   }
 }

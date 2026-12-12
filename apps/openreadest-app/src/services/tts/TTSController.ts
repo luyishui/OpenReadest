@@ -175,6 +175,9 @@ export class TTSController extends EventTarget {
   }
 
   async applyOpenAICompatibleConfig(config: OpenAICompatibleConfig | null): Promise<boolean> {
+    // Never swap the active client under a live speak generator.
+    await this.stop();
+
     if (!config) {
       this.ttsOpenAIClient?.clearConfig();
       if (this.ttsOpenAIClient) {
@@ -182,8 +185,12 @@ export class TTSController extends EventTarget {
       }
       this.ttsOpenAIClient = null;
       this.ttsOpenAIVoices = [];
+      const fallback = this.ttsWebClient.initialized ? this.ttsWebClient : this.ttsEdgeClient;
       if (this.ttsClient.name === 'openai-compatible') {
-        this.ttsClient = this.ttsWebClient.initialized ? this.ttsWebClient : this.ttsEdgeClient;
+        this.ttsClient = fallback;
+      }
+      if (TTSUtils.getPreferredClient() === 'openai-compatible') {
+        TTSUtils.setPreferredClient(fallback.name);
       }
       return false;
     }
@@ -193,6 +200,7 @@ export class TTSController extends EventTarget {
       client = new OpenAICompatibleTTSClient(this, this.appService, config, this.audioCache);
       this.ttsOpenAIClient = client;
     } else {
+      client.clearAudioUrls();
       client.setConfig(config);
     }
     const ok = await client.init();
@@ -697,13 +705,21 @@ export class TTSController extends EventTarget {
         const iter = await this.ttsClient.speak(ssml, signal, false, {
           stopAfterFirstMark: oneSentence,
         });
-        let lastCode;
-        for await (const { code } of iter) {
+        let lastCode: string | undefined;
+        let lastError = '';
+        for await (const { code, message } of iter) {
           if (signal.aborted) {
             resolve();
             return;
           }
           lastCode = code;
+          if (code === 'error' && message) lastError = message;
+        }
+
+        if (lastCode === 'error' && !signal.aborted) {
+          resolve();
+          this.error(new Error(lastError || 'TTS playback failed'));
+          return;
         }
 
         if (lastCode === 'end' && this.state === 'playing' && !oneTime) {
@@ -1048,6 +1064,8 @@ export class TTSController extends EventTarget {
   error(e: unknown) {
     console.error(e);
     this.state = 'stopped';
+    const message = e instanceof Error ? e.message : String(e);
+    this.dispatchEvent(new CustomEvent('tts-error', { detail: { message } }));
   }
 
   async shutdown() {

@@ -10,6 +10,8 @@ import {
 } from '@/services/tts/OpenAICompatibleTTSClient';
 import { MemoryAudioCacheStorage, TTSAudioCache } from '@/services/tts/audioCache';
 import { TTSController } from '@/services/tts/TTSController';
+import { TTSUtils } from '@/services/tts/TTSUtils';
+import type { TTSClient } from '@/services/tts/TTSClient';
 
 // jsdom does not implement CSS.escape, which foliate's TTS uses for mark ids.
 if (typeof globalThis.CSS === 'undefined') {
@@ -50,6 +52,10 @@ const makeView = (doc: Document) =>
 
 beforeEach(() => {
   localStorage.clear();
+  // jsdom does not implement media playback; individual tests can still
+  // install a fake Audio element for the playback path.
+  HTMLMediaElement.prototype.pause = vi.fn();
+  HTMLMediaElement.prototype.play = vi.fn(async () => {});
 });
 
 afterEach(() => {
@@ -162,6 +168,79 @@ describe('OpenAICompatibleTTSClient', () => {
     expect(client.supportsWordBoundaries()).toBe(false);
     expect(client.getGranularities()).toEqual(['sentence']);
     expect(client.getVoiceId()).toBe(DEFAULT_OPENAI_COMPATIBLE_CONFIG.voice);
+  });
+
+  it('stops the active client before enabling or clearing BYOK', async () => {
+    const doc = document.implementation.createHTMLDocument('byok-swap');
+    const controller = new TTSController(null, makeView(doc));
+    const stop = vi.fn(async () => {});
+    controller.ttsClient = { name: 'fake', initialized: true, stop } as unknown as TTSClient;
+    controller.state = 'playing';
+
+    expect(await controller.applyOpenAICompatibleConfig(CONFIG)).toBe(true);
+    expect(stop).toHaveBeenCalledTimes(1);
+    const client = controller.getOpenAICompatibleClient();
+    expect(client).not.toBeNull();
+    const byokStop = vi.spyOn(client!, 'stop');
+
+    await controller.applyOpenAICompatibleConfig(null);
+    expect(stop).toHaveBeenCalledTimes(1);
+    // One stop before the swap and one from the client's shutdown.
+    expect(byokStop).toHaveBeenCalledTimes(2);
+    expect(TTSUtils.getPreferredClient()).not.toBe('openai-compatible');
+    await controller.shutdown();
+  });
+
+  it('exits playing and emits a sanitized tts-error on playback failure', async () => {
+    const doc = document.implementation.createHTMLDocument('byok-playback-error');
+    doc.body.innerHTML = '<p>First sentence. Second sentence.</p>';
+    const controller = new TTSController(null, makeView(doc));
+    controller.setBookHash('book-hash');
+    await controller.initViewTTS();
+    expect(await controller.applyOpenAICompatibleConfig(CONFIG)).toBe(true);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('denied', { status: 401, statusText: 'Unauthorized' })),
+    );
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const errors: string[] = [];
+    controller.addEventListener('tts-error', (event) => {
+      errors.push((event as CustomEvent<{ message: string }>).detail.message);
+    });
+    const view = controller.view as unknown as {
+      tts: { start: () => string | undefined } | null;
+    };
+    await controller.speak(view.tts!.start()!);
+
+    await vi.waitFor(() => expect(errors).toHaveLength(1));
+    expect(controller.state).toBe('stopped');
+    expect(errors[0]).toContain('401');
+    expect(errors[0]).not.toContain(CONFIG.apiKey);
+    await controller.shutdown();
+  });
+
+  it('keeps playback working when cache reads and writes fail', async () => {
+    const failingCache = {
+      getAudio: vi.fn(async () => {
+        throw new Error('IndexedDB unavailable');
+      }),
+      putAudio: vi.fn(async () => {
+        throw new Error('QuotaExceededError');
+      }),
+    } as unknown as TTSAudioCache;
+    const client = new OpenAICompatibleTTSClient(undefined, null, CONFIG, failingCache, 100);
+    const fetchMock = vi.fn(async () => audioResponse());
+    vi.stubGlobal('fetch', fetchMock);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const blob = await client.synthesize('Hello');
+    expect(blob.size).toBeGreaterThan(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(failingCache.getAudio).toHaveBeenCalledTimes(1);
+    expect(failingCache.putAudio).toHaveBeenCalledTimes(1);
+    await client.shutdown();
   });
 
   it('caches the current chapter through the controller and reuses it', async () => {

@@ -110,8 +110,14 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
   useEffect(() => {
     if (ttsControllerRef.current) return;
     const bookHash = bookKey.split('-')[0]!;
-    const session = useTtsPlayerStore.getState().getSessionByHash(bookHash);
+    const store = useTtsPlayerStore.getState();
+    const { attachedReaderBookKey } = store;
+    const session = store.getSessionByHash(bookHash);
     if (!session || session.controller.state === 'stopped') return;
+    // Never steal a session owned by another pane; only adopt a background
+    // session or one with no mounted reader.
+    if (attachedReaderBookKey && attachedReaderBookKey !== bookKey) return;
+    if (!session.detached && attachedReaderBookKey !== null) return;
     const controller = session.controller;
     ttsControllerRef.current = controller;
     setTtsController(controller);
@@ -225,7 +231,11 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
       const liveSession =
         !!controller && session?.controller === controller && controller.state !== 'stopped';
 
-      if (controller && !detached && liveSession) {
+      // Always release the reader attachment, even for an adopted (already
+      // detached) session; otherwise MiniAudioPlayer stays hidden forever.
+      store.detachReader(bookKey);
+
+      if (controller && liveSession) {
         // Route changes, pane closes and desktop grid closes can unmount the
         // reader before ReaderContent dispatches tts-stop. Hand the live
         // session to the global player instead of killing the audio.
@@ -354,15 +364,46 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
     const handleABLoopChange = (e: Event) => {
       setAbLoopState((e as CustomEvent<ABLoopSnapshot>).detail);
     };
+    const syncMediaPlaybackState = (playing: boolean) => {
+      const mediaSession = mediaSessionRef.current;
+      if (mediaSession instanceof TauriMediaSession) {
+        void mediaSession.updatePlaybackState({ playing });
+      } else if (mediaSession) {
+        mediaSession.playbackState = playing ? 'playing' : 'paused';
+      }
+    };
     const handleSentencePaused = () => {
       setIsPlaying(false);
       setIsPaused(true);
-      const mediaSession = mediaSessionRef.current;
-      if (mediaSession instanceof TauriMediaSession) {
-        void mediaSession.updatePlaybackState({ playing: false });
-      } else if (mediaSession) {
-        mediaSession.playbackState = 'paused';
+      syncMediaPlaybackState(false);
+    };
+    const handleStateChange = (e: Event) => {
+      const state = (e as CustomEvent<{ state: string }>).detail.state;
+      if (state === 'playing') {
+        setIsPlaying(true);
+        setIsPaused(false);
+        syncMediaPlaybackState(true);
+      } else if (state.includes('paused')) {
+        setIsPlaying(false);
+        setIsPaused(true);
+        syncMediaPlaybackState(false);
+      } else if (state === 'stopped') {
+        setIsPlaying(false);
+        setIsPaused(false);
+        syncMediaPlaybackState(false);
       }
+    };
+    const handleTTSError = (e: Event) => {
+      const message = (e as CustomEvent<{ message?: string }>).detail?.message;
+      setIsPlaying(false);
+      setIsPaused(false);
+      syncMediaPlaybackState(false);
+      eventDispatcher.dispatch('toast', {
+        message: message ? `${_('Read aloud failed')}: ${message}` : _('Read aloud failed'),
+        type: 'error',
+        timeout: 5000,
+      });
+      void handleStop(bookKey);
     };
 
     setSentenceMode(!!ttsController.sentenceBySentence);
@@ -373,12 +414,16 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
     ttsController.addEventListener('tts-highlight-mark', handleHighlightMark);
     ttsController.addEventListener('tts-ab-loop-change', handleABLoopChange);
     ttsController.addEventListener('tts-sentence-paused', handleSentencePaused);
+    ttsController.addEventListener('tts-state-change', handleStateChange);
+    ttsController.addEventListener('tts-error', handleTTSError);
     return () => {
       ttsController.removeEventListener('tts-need-auth', handleNeedAuth);
       ttsController.removeEventListener('tts-speak-mark', handleSpeakMark);
       ttsController.removeEventListener('tts-highlight-mark', handleHighlightMark);
       ttsController.removeEventListener('tts-ab-loop-change', handleABLoopChange);
       ttsController.removeEventListener('tts-sentence-paused', handleSentencePaused);
+      ttsController.removeEventListener('tts-state-change', handleStateChange);
+      ttsController.removeEventListener('tts-error', handleTTSError);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ttsController, bookKey]);

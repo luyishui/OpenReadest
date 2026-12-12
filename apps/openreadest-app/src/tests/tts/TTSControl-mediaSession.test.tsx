@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
-import { render, cleanup, act } from '@testing-library/react';
+import { render, cleanup, act, screen, fireEvent } from '@testing-library/react';
 import { eventDispatcher } from '@/utils/event';
 
 type Handler = () => void;
@@ -78,7 +78,14 @@ vi.mock('@/store/settingsStore', () => ({
 vi.mock('@/store/bookDataStore', () => ({
   useBookDataStore: () => ({
     getBookData: () => ({
-      book: { title: 'T', author: 'A', coverImageUrl: '', format: 'EPUB', primaryLanguage: 'en' },
+      book: {
+        hash: 'book1',
+        title: 'T',
+        author: 'A',
+        coverImageUrl: '',
+        format: 'EPUB',
+        primaryLanguage: 'en',
+      },
     }),
   }),
 }));
@@ -113,9 +120,38 @@ vi.mock('@/utils/ssml', () => ({ parseSSMLLang: () => 'en' }));
 vi.mock('@/utils/misc', () => ({ getLocale: () => 'en' }));
 vi.mock('@/utils/sel', () => ({ getPopupPosition: () => ({}) }));
 vi.mock('@/components/Overlay', () => ({ Overlay: () => null }));
-vi.mock('@/components/Popup', () => ({ default: () => null }));
-vi.mock('@/app/reader/components/tts/TTSPanel', () => ({ default: () => null }));
-vi.mock('@/app/reader/components/tts/TTSIcon', () => ({ default: () => null }));
+vi.mock('@/components/Popup', async () => {
+  const React = await import('react');
+  return {
+    default: ({ children }: { children?: React.ReactNode }) =>
+      React.createElement('div', null, children),
+  };
+});
+vi.mock('@/app/reader/components/tts/TTSPanel', async () => {
+  const React = await import('react');
+  return {
+    default: (props: { isPlaying: boolean; onTogglePlay: () => void }) =>
+      React.createElement(
+        'div',
+        { 'data-testid': 'tts-panel', 'data-playing': String(props.isPlaying) },
+        React.createElement('button', {
+          'data-testid': 'toggle-play',
+          onClick: props.onTogglePlay,
+        }),
+      ),
+  };
+});
+vi.mock('@/app/reader/components/tts/TTSIcon', async () => {
+  const React = await import('react');
+  return {
+    default: (props: { isPlaying: boolean; onClick: () => void }) =>
+      React.createElement('button', {
+        'data-testid': 'tts-icon',
+        'data-playing': String(props.isPlaying),
+        onClick: props.onClick,
+      }),
+  };
+});
 vi.mock('@/app/reader/components/tts/TTSBar', () => ({ default: () => null }));
 
 import TTSControl from '@/app/reader/components/tts/TTSControl';
@@ -131,9 +167,12 @@ const insets = { top: 0, right: 0, bottom: 0, left: 0 };
 interface FakeSession {
   handlers: Record<string, Handler>;
   setActive: Mock<(s: MediaSessionState) => Promise<void>>;
+  updatePlaybackState: Mock<(s: { playing: boolean }) => Promise<void>>;
 }
 interface FakeController extends EventTarget {
+  state: string;
   pause: Mock<() => Promise<void>>;
+  resume: Mock<() => Promise<void>>;
   speak: Mock<(ssml: string, oneTime?: boolean) => Promise<void>>;
   shutdown: Mock<() => Promise<void>>;
 }
@@ -146,6 +185,11 @@ const speak = () => act(async () => eventDispatcher.dispatch('tts-speak', { book
 const stop = () => act(async () => eventDispatcher.dispatch('tts-stop', { bookKey: KEY }));
 
 beforeEach(() => {
+  globalThis.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  } as never;
   state.session = new TauriMediaSession();
   state.controllers = [];
   state.imageGate = null;
@@ -357,5 +401,110 @@ describe('TTSControl media session lifecycle', () => {
     await act(async () => {
       await useTtsPlayerStore.getState().stop();
     });
+  });
+
+  it('syncs play/pause state from controller state events and pauses correctly', async () => {
+    render(<TTSControl bookKey={KEY} gridInsets={insets} />);
+    await speak();
+    const controller = lastController();
+    expect(screen.getByTestId('tts-icon').getAttribute('data-playing')).toBe('true');
+
+    await act(async () => {
+      controller.state = 'paused';
+      controller.dispatchEvent(
+        new CustomEvent('tts-state-change', { detail: { state: 'paused' } }),
+      );
+    });
+    expect(screen.getByTestId('tts-icon').getAttribute('data-playing')).toBe('false');
+    expect(session().updatePlaybackState).toHaveBeenCalledWith({ playing: false });
+
+    fireEvent.click(screen.getByTestId('tts-icon'));
+    expect(screen.getByTestId('tts-panel').getAttribute('data-playing')).toBe('false');
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('toggle-play'));
+    });
+    expect(controller.resume).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      controller.state = 'playing';
+      controller.dispatchEvent(
+        new CustomEvent('tts-state-change', { detail: { state: 'playing' } }),
+      );
+    });
+    expect(screen.getByTestId('tts-icon').getAttribute('data-playing')).toBe('true');
+    expect(session().updatePlaybackState).toHaveBeenCalledWith({ playing: true });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('toggle-play'));
+    });
+    expect(controller.pause).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows a sanitized error toast and stops on tts-error', async () => {
+    render(<TTSControl bookKey={KEY} gridInsets={insets} />);
+    await speak();
+    const controller = lastController();
+    const toast = vi.fn();
+    eventDispatcher.on('toast', toast);
+
+    await act(async () => {
+      controller.dispatchEvent(
+        new CustomEvent('tts-error', { detail: { message: '401 [redacted]' } }),
+      );
+    });
+
+    expect(controller.shutdown).toHaveBeenCalledTimes(1);
+    expect(toast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        detail: expect.objectContaining({ type: 'error' }),
+      }),
+    );
+    await act(async () => {});
+    expect(useTtsPlayerStore.getState().session).toBeNull();
+    eventDispatcher.off('toast', toast);
+  });
+
+  it('restores the mini player after re-adopting and leaving a background session', async () => {
+    const first = render(<TTSControl bookKey={KEY} gridInsets={insets} />);
+    await speak();
+    const controller = lastController();
+    first.unmount();
+    await act(async () => {});
+    expect(useTtsPlayerStore.getState().session?.detached).toBe(true);
+    expect(useTtsPlayerStore.getState().attachedReaderBookKey).toBeNull();
+
+    const second = render(<TTSControl bookKey={KEY} gridInsets={insets} />);
+    await act(async () => {});
+    expect(useTtsPlayerStore.getState().attachedReaderBookKey).toBe(KEY);
+    second.unmount();
+    await act(async () => {});
+    expect(useTtsPlayerStore.getState().attachedReaderBookKey).toBeNull();
+    expect(useTtsPlayerStore.getState().session?.controller).toBe(controller);
+    expect(controller.shutdown).not.toHaveBeenCalled();
+  });
+
+  it('does not steal a background session already attached to another pane', async () => {
+    const controller = new TTSController(null, state.view as never);
+    useTtsPlayerStore.getState().claimSession({
+      book: {
+        bookKey: 'book1-otherpane',
+        bookHash: 'book1',
+        title: 'T',
+        author: 'A',
+        coverUrl: '',
+      },
+      controller,
+      sentences: [],
+      currentIndex: 0,
+      sectionIndex: 0,
+      rate: 1,
+      voiceId: '',
+      voiceLang: 'en',
+    });
+    useTtsPlayerStore.getState().attachReader('book1-otherpane');
+
+    render(<TTSControl bookKey={KEY} gridInsets={insets} />);
+    await act(async () => {});
+    expect(useTtsPlayerStore.getState().attachedReaderBookKey).toBe('book1-otherpane');
+    expect(useTtsPlayerStore.getState().session?.book.bookKey).toBe('book1-otherpane');
   });
 });

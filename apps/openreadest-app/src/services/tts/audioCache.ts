@@ -82,9 +82,10 @@ export class IndexedDbAudioCacheStorage implements TTSAudioCacheStorage {
 
   #getDb(): Promise<IDBDatabase> {
     if (this.#dbPromise) return this.#dbPromise;
-    this.#dbPromise = new Promise((resolve, reject) => {
+    const promise = new Promise<IDBDatabase>((resolve, reject) => {
       const request = indexedDB.open(DB_NAME, DB_VERSION);
       request.onerror = () => reject(request.error ?? new Error('IndexedDB open failed'));
+      request.onblocked = () => reject(new Error('IndexedDB open blocked'));
       request.onupgradeneeded = () => {
         const db = request.result;
         if (!db.objectStoreNames.contains(STORE_NAME)) {
@@ -93,16 +94,39 @@ export class IndexedDbAudioCacheStorage implements TTSAudioCacheStorage {
       };
       request.onsuccess = () => resolve(request.result);
     });
-    return this.#dbPromise;
+    this.#dbPromise = promise;
+    // A failed open must be retried on the next operation, not cached forever.
+    promise.catch(() => {
+      if (this.#dbPromise === promise) this.#dbPromise = null;
+    });
+    return promise;
   }
 
   async #transaction<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => IDBRequest<T>) {
     const db = await this.#getDb();
     return new Promise<T>((resolve, reject) => {
-      const transaction = db.transaction(STORE_NAME, mode);
-      const request = run(transaction.objectStore(STORE_NAME));
+      let transaction: IDBTransaction;
+      let request: IDBRequest<T>;
+      try {
+        transaction = db.transaction(STORE_NAME, mode);
+        request = run(transaction.objectStore(STORE_NAME));
+      } catch (error) {
+        reject(error);
+        return;
+      }
+
+      let result: T;
+      request.onsuccess = () => {
+        result = request.result;
+      };
       request.onerror = () => reject(request.error ?? new Error('IndexedDB request failed'));
-      request.onsuccess = () => resolve(request.result);
+      // Read-write commits asynchronously; resolving on request success would
+      // report a write that a later quota abort can still roll back.
+      transaction.oncomplete = () => resolve(result);
+      transaction.onerror = () =>
+        reject(transaction.error ?? new Error('IndexedDB transaction failed'));
+      transaction.onabort = () =>
+        reject(transaction.error ?? new Error('IndexedDB transaction aborted'));
     });
   }
 

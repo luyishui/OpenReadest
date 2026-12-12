@@ -31,14 +31,20 @@ const makeView = (doc: Document) =>
     tts: null,
   }) as never;
 
-const makeClient = (outcome: 'end' | 'error' = 'error', supportsWords = false): TTSClient => ({
+const makeClient = (
+  outcome: 'end' | 'error' | 'stall' = 'stall',
+  supportsWords = false,
+): TTSClient => ({
   name: 'fake-tts',
   initialized: true,
   init: vi.fn(async () => true),
   shutdown: vi.fn(async () => {}),
   speak: vi.fn(async function* () {
-    // 'error' stops after the first chunk so tests can inspect state without
-    // the controller auto-advancing the whole section.
+    if (outcome === 'stall') {
+      // Leave the controller in 'playing' without auto-advancing the section.
+      yield { code: 'boundary' as const, message: 'test-stall' };
+      return;
+    }
     yield { code: outcome, message: 'test-stop' };
   }),
   pause: vi.fn(async () => true),
@@ -225,7 +231,7 @@ describe('TTSController lyrics and headless playback', () => {
   it('rebases to A when an A-B loop starts during playback', async () => {
     const doc = makeDoc();
     const controller = new TTSController(null, makeView(doc));
-    const client = makeClient('error');
+    const client = makeClient('stall');
     controller.ttsClient = client;
     await controller.initViewTTS();
 
@@ -313,6 +319,25 @@ describe('TTSController lyrics and headless playback', () => {
     });
     await vi.waitFor(() => expect(controller.state).toBe('stop-paused'));
     expect(controller.getLyrics()?.sectionIndex).toBe(1);
+    await controller.shutdown();
+  });
+
+  it('surfaces playback errors and leaves the playing state', async () => {
+    const doc = makeDoc();
+    const controller = new TTSController(null, makeView(doc));
+    const client = makeClient('error');
+    controller.ttsClient = client;
+    await controller.initViewTTS();
+
+    const errors: string[] = [];
+    controller.addEventListener('tts-error', (event) => {
+      errors.push((event as CustomEvent<{ message: string }>).detail.message);
+    });
+
+    await controller.speakSentenceAt(0);
+    await vi.waitFor(() => expect(errors).toHaveLength(1));
+    expect(controller.state).toBe('stopped');
+    expect(errors[0]).toBe('test-stop');
     await controller.shutdown();
   });
 

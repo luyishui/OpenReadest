@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
+  IndexedDbAudioCacheStorage,
   MemoryAudioCacheStorage,
   TTSAudioCache,
   TTSAudioCacheStorage,
@@ -103,6 +104,29 @@ describe('TTSAudioCache', () => {
     await cache.clear();
     expect(await cache.getStats()).toEqual({ count: 0, bytes: 0 });
     expect(await cache.getAudio('k1')).toBeNull();
+  });
+
+  it('retries IndexedDB open after a failure instead of caching the rejected promise', async () => {
+    const open = vi.fn(() => {
+      const request = {
+        error: new Error('denied'),
+        result: undefined,
+        onerror: null,
+        onsuccess: null,
+        onupgradeneeded: null,
+      } as unknown as IDBOpenDBRequest;
+      queueMicrotask(() => (request.onerror as () => void)?.());
+      return request;
+    });
+    vi.stubGlobal('indexedDB', { open });
+    try {
+      const storage = new IndexedDbAudioCacheStorage();
+      await expect(storage.get('k')).rejects.toThrow();
+      await expect(storage.get('k')).rejects.toThrow();
+      expect(open).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('evicts the oldest entries when exceeding the byte budget', async () => {
