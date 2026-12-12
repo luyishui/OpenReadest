@@ -244,9 +244,9 @@ describe('PDF dark inversion', () => {
       { bg: '#000000', fg: '#ffffff', primary: '#ffffff', palette: {} as never, isDarkMode: true },
     );
     expect(pdfDoc.documentElement.classList.contains(PDF_DARK_INVERT_CLASS)).toBe(true);
-    expect(
-      pdfDoc.documentElement.style.getPropertyValue('--pdf-dark-invert-filter'),
-    ).toContain('hue-rotate(180deg)');
+    expect(pdfDoc.documentElement.style.getPropertyValue('--pdf-dark-invert-filter')).toContain(
+      'hue-rotate(180deg)',
+    );
     const style = pdfDoc.getElementById('fixed-layout-styles') as HTMLStyleElement;
     expect(style.textContent).toContain('var(--pdf-dark-invert-filter)');
 
