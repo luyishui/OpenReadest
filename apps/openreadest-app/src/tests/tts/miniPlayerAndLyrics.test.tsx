@@ -164,6 +164,23 @@ describe('ttsPlayerStore and MiniAudioPlayer', () => {
     expect(deactivateTTSMediaSession).toHaveBeenCalled();
   });
 
+  it('replays a sentence-paused session instead of resuming dead audio', async () => {
+    const controller = new FakeController();
+    controller.state = 'stop-paused';
+    claim(controller);
+    await act(async () => {
+      useTtsPlayerStore.getState().detachToBackground(BOOK_KEY);
+    });
+    render(<MiniAudioPlayer />);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Play' }));
+    });
+
+    expect(controller.start).toHaveBeenCalledTimes(1);
+    expect(controller.resume).not.toHaveBeenCalled();
+  });
+
   it('cycles the playback rate from the mini player', async () => {
     const controller = new FakeController();
     claim(controller);

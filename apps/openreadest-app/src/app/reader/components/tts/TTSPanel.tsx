@@ -12,12 +12,14 @@ import {
 import { TbChevronCompactDown, TbChevronCompactUp } from 'react-icons/tb';
 import { RiVoiceAiFill } from 'react-icons/ri';
 import { TTSVoicesGroup } from '@/services/tts';
+import { ABLoopSnapshot } from '@/services/tts/abLoop';
 import { useEnv } from '@/context/EnvContext';
 import { useReaderStore } from '@/store/readerStore';
 import { TranslationFunc, useTranslation } from '@/hooks/useTranslation';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useDefaultIconSize, useResponsiveSize } from '@/hooks/useResponsiveSize';
 import { getLanguageName } from '@/utils/lang';
+import ABLoopControls from './ABLoopControls';
 
 type TTSPanelProps = {
   bookKey: string;
@@ -35,6 +37,13 @@ type TTSPanelProps = {
   onSelectTimeout: (bookKey: string, value: number) => void;
   onToogleTTSBar: () => void;
   onShowLyrics: () => void;
+  abLoop: ABLoopSnapshot;
+  sentenceMode: boolean;
+  onToggleSentenceMode: () => void;
+  onSetLoopStart: () => void;
+  onSetLoopEnd: () => void;
+  onClearABLoop: () => void;
+  onSetLoopCount: (maxLoops: number | null) => void;
 };
 
 const getTTSTimeoutOptions = (_: TranslationFunc) => {
@@ -125,6 +134,13 @@ const TTSPanel = ({
   onSelectTimeout,
   onToogleTTSBar,
   onShowLyrics,
+  abLoop,
+  sentenceMode,
+  onToggleSentenceMode,
+  onSetLoopStart,
+  onSetLoopEnd,
+  onClearABLoop,
+  onSetLoopCount,
 }: TTSPanelProps) => {
   const _ = useTranslation();
   const { envConfig } = useEnv();
@@ -394,6 +410,17 @@ const TTSPanel = ({
           <MdOutlineLyrics size={iconSize32} />
         </button>
       </div>
+
+      <ABLoopControls
+        loop={abLoop}
+        sentenceMode={sentenceMode}
+        onToggleSentenceMode={onToggleSentenceMode}
+        onSetStart={onSetLoopStart}
+        onSetEnd={onSetLoopEnd}
+        onClear={onClearABLoop}
+        onSetMaxLoops={onSetLoopCount}
+      />
+
       <div className='flex h-4 items-center justify-center opacity-60 transition-transform duration-200 hover:scale-105 hover:opacity-100'>
         <button
           onClick={onToogleTTSBar}

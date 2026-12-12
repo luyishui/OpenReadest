@@ -3,10 +3,11 @@ import { addPluginListener, PluginListener } from '@tauri-apps/api/core';
 import { getUserLocale } from '@/utils/misc';
 import { parseSSMLMarks } from '@/utils/ssml';
 import { stubTranslation as _ } from '@/utils/misc';
-import { TTSClient, TTSMessageEvent } from './TTSClient';
+import { TTSClient, TTSMessageEvent, TTSPlayOptions } from './TTSClient';
 import { TTSGranularity, TTSMark, TTSVoice, TTSVoicesGroup } from './types';
 import { TTSUtils } from './TTSUtils';
 import { TTSController } from './TTSController';
+import { segmentWords, wordIndexAtChar } from './wordHighlight';
 
 type TTSEventPayload = {
   utteranceId: string;
@@ -46,6 +47,7 @@ export class NativeTTSClient implements TTSClient {
   #currentVoiceId = '';
   #rate = 1.0;
   #pitch = 1.0;
+  #supportsWordBoundary = true;
 
   #eventListener: PluginListener | null = null;
   #activeUtterances = new Map<
@@ -110,6 +112,45 @@ export class NativeTTSClient implements TTSClient {
     this.#currentVoiceId = voiceId;
     this.#speakingLang = voiceLang;
     await this.setVoice(voiceId);
+
+    const words = this.#supportsWordBoundary ? segmentWords(mark.text, voiceLang) : [];
+    if (this.#supportsWordBoundary) {
+      this.controller?.prepareSpeakWords(words.map((word) => word.text));
+    }
+    let rangeSeen = false;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    if (this.#supportsWordBoundary && words.length > 0) {
+      fallbackTimer = setTimeout(() => {
+        if (!rangeSeen) {
+          this.#supportsWordBoundary = false;
+          this.controller?.cancelWordHighlight();
+        }
+      }, 800);
+    }
+
+    const handleEvent = (event: TTSMessageEvent) => {
+      const rawMark = event.mark;
+      if (
+        this.#supportsWordBoundary &&
+        event.code === 'boundary' &&
+        event.message === 'range' &&
+        rawMark?.startsWith('pos:')
+      ) {
+        rangeSeen = true;
+        if (fallbackTimer) {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = null;
+        }
+        const match = rawMark.match(/^pos:(\d+)-(\d+)$/);
+        if (match) {
+          const index = wordIndexAtChar(words, Number(match[1]));
+          if (index >= 0) this.controller?.dispatchSpeakWord(index);
+        }
+      }
+      event.mark = mark.name;
+      return event;
+    };
+
     try {
       const result = await invoke<{ utteranceId: string }>('plugin:native-tts|speak', {
         payload: { text: mark.text, preload },
@@ -140,8 +181,7 @@ export class NativeTTSClient implements TTSClient {
           if (!utteranceData) break;
 
           if (utteranceData.eventQueue.length > 0) {
-            const event = utteranceData.eventQueue.shift()!;
-            event.mark = mark.name;
+            const event = handleEvent(utteranceData.eventQueue.shift()!);
             yield event;
 
             if (event.code === 'end' || event.code === 'error') {
@@ -160,7 +200,7 @@ export class NativeTTSClient implements TTSClient {
               setTimeout(() => resolve(null), 100),
             );
             const result = await Promise.race([eventPromise, timeoutPromise]);
-            if (result) yield result;
+            if (result) yield handleEvent(result);
           }
 
           if (signal.aborted) {
@@ -174,11 +214,19 @@ export class NativeTTSClient implements TTSClient {
     } catch (error) {
       console.error('Failed to speak:', error);
       throw error;
+    } finally {
+      if (fallbackTimer) clearTimeout(fallbackTimer);
     }
   }
 
-  async *speak(ssml: string, signal: AbortSignal, preload: boolean = false) {
+  async *speak(
+    ssml: string,
+    signal: AbortSignal,
+    preload: boolean = false,
+    options?: TTSPlayOptions,
+  ) {
     const { marks } = parseSSMLMarks(ssml, this.#primaryLang);
+    const stopAfterFirstMark = options?.stopAfterFirstMark ?? false;
 
     for (const mark of marks) {
       this.controller?.dispatchSpeakMark(mark);
@@ -189,6 +237,7 @@ export class NativeTTSClient implements TTSClient {
         }
         yield ev;
       }
+      if (stopAfterFirstMark) break;
     }
   }
 
@@ -292,6 +341,10 @@ export class NativeTTSClient implements TTSClient {
 
   setPrimaryLang(lang: string) {
     this.#primaryLang = lang;
+  }
+
+  supportsWordBoundaries(): boolean {
+    return this.#supportsWordBoundary;
   }
 
   getGranularities(): TTSGranularity[] {

@@ -13,6 +13,7 @@ import { proofreadTransformer } from '@/services/transformers/proofread';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useResponsiveSize } from '@/hooks/useResponsiveSize';
 import { TTSController, SILENCE_DATA, TTSMark, TTSHighlightOptions } from '@/services/tts';
+import { ABLoopSnapshot } from '@/services/tts/abLoop';
 import { useTtsStatsRecorder } from '@/hooks/useTtsStatsRecorder';
 import { getMediaSession, TauriMediaSession } from '@/libs/mediaSession';
 import { getPopupPosition, Position } from '@/utils/sel';
@@ -32,8 +33,20 @@ import TTSBar from './TTSBar';
 import TTSLyricsView from './TTSLyricsView';
 
 const POPUP_WIDTH = 282;
-const POPUP_HEIGHT = 160;
+const POPUP_HEIGHT = 205;
 const POPUP_PADDING = 10;
+
+const DEFAULT_AB_LOOP: ABLoopSnapshot = {
+  state: 'idle',
+  aIndex: null,
+  bIndex: null,
+  completedLoops: 0,
+  maxLoops: 3,
+  sectionIndex: -1,
+};
+
+const readABLoopState = (controller: TTSController): ABLoopSnapshot =>
+  controller.getABLoopState?.() ?? DEFAULT_AB_LOOP;
 
 interface TTSControlProps {
   bookKey: string;
@@ -57,6 +70,8 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
   const [showIndicator, setShowIndicator] = useState(false);
   const [showPanel, setShowPanel] = useState(false);
   const [showLyrics, setShowLyrics] = useState(false);
+  const [sentenceMode, setSentenceMode] = useState(false);
+  const [abLoopState, setAbLoopState] = useState<ABLoopSnapshot>(DEFAULT_AB_LOOP);
   const [showTTSBar, setShowTTSBar] = useState(() => !!viewSettings?.showTTSBar);
   const [panelPosition, setPanelPosition] = useState<Position>();
   const [trianglePosition, setTrianglePosition] = useState<Position>();
@@ -101,6 +116,8 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
     setShowIndicator(true);
     setIsPlaying(controller.state === 'playing');
     setIsPaused(controller.state.includes('paused'));
+    setSentenceMode(!!controller.sentenceBySentence);
+    setAbLoopState(readABLoopState(controller));
     setTTSEnabled(bookKey, true);
     useTtsPlayerStore.getState().attachReader(bookKey);
     const speakingLang = controller.getSpeakingLang?.();
@@ -331,13 +348,34 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
       }
     };
 
+    const handleABLoopChange = (e: Event) => {
+      setAbLoopState((e as CustomEvent<ABLoopSnapshot>).detail);
+    };
+    const handleSentencePaused = () => {
+      setIsPlaying(false);
+      setIsPaused(true);
+      const mediaSession = mediaSessionRef.current;
+      if (mediaSession instanceof TauriMediaSession) {
+        void mediaSession.updatePlaybackState({ playing: false });
+      } else if (mediaSession) {
+        mediaSession.playbackState = 'paused';
+      }
+    };
+
+    setSentenceMode(!!ttsController.sentenceBySentence);
+    setAbLoopState(readABLoopState(ttsController));
+
     ttsController.addEventListener('tts-need-auth', handleNeedAuth);
     ttsController.addEventListener('tts-speak-mark', handleSpeakMark);
     ttsController.addEventListener('tts-highlight-mark', handleHighlightMark);
+    ttsController.addEventListener('tts-ab-loop-change', handleABLoopChange);
+    ttsController.addEventListener('tts-sentence-paused', handleSentencePaused);
     return () => {
       ttsController.removeEventListener('tts-need-auth', handleNeedAuth);
       ttsController.removeEventListener('tts-speak-mark', handleSpeakMark);
       ttsController.removeEventListener('tts-highlight-mark', handleHighlightMark);
+      ttsController.removeEventListener('tts-ab-loop-change', handleABLoopChange);
+      ttsController.removeEventListener('tts-sentence-paused', handleSentencePaused);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ttsController, bookKey]);
@@ -576,6 +614,8 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
             voiceId: ttsController.getVoiceId?.() || '',
             voiceLang: ttsController.getSpeakingLang?.() || lang,
           });
+          setSentenceMode(!!ttsController.sentenceBySentence);
+          setAbLoopState(readABLoopState(ttsController));
         }
       }
       setTtsClientsInitialized(true);
@@ -711,6 +751,8 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
       }
       await deinitMediaSession();
       await useTtsPlayerStore.getState().clearSession(bookKey, true);
+      setSentenceMode(false);
+      setAbLoopState(DEFAULT_AB_LOOP);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [appService],
@@ -804,6 +846,55 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
       setShowPanel(false);
     }
     setViewSettings(bookKey, viewSettings);
+  };
+
+  const handleToggleSentenceMode = () => {
+    const ttsController = ttsControllerRef.current;
+    if (!ttsController) return;
+    const next = !ttsController.sentenceBySentence;
+    ttsController.setSentenceBySentence?.(next);
+    setSentenceMode(next);
+  };
+
+  const handleSetLoopStart = () => {
+    const ttsController = ttsControllerRef.current;
+    if (!ttsController) return;
+    if (!(ttsController.setABStart?.() ?? false)) {
+      eventDispatcher.dispatch('toast', {
+        message: _('Start reading aloud before setting the loop start'),
+        type: 'warning',
+      });
+      return;
+    }
+    setAbLoopState(readABLoopState(ttsController));
+  };
+
+  const handleSetLoopEnd = () => {
+    const ttsController = ttsControllerRef.current;
+    if (!ttsController) return;
+    if (!(ttsController.setABEnd?.() ?? false)) {
+      eventDispatcher.dispatch('toast', {
+        message: _('Set the loop end after the loop start'),
+        type: 'warning',
+      });
+      return;
+    }
+    ttsController.startABLoop?.();
+    setAbLoopState(readABLoopState(ttsController));
+  };
+
+  const handleClearABLoop = () => {
+    const ttsController = ttsControllerRef.current;
+    if (!ttsController) return;
+    ttsController.clearABLoop?.();
+    setAbLoopState(readABLoopState(ttsController));
+  };
+
+  const handleSetLoopCount = (maxLoops: number | null) => {
+    const ttsController = ttsControllerRef.current;
+    if (!ttsController) return;
+    ttsController.setABLoopCount?.(maxLoops);
+    setAbLoopState(readABLoopState(ttsController));
   };
 
   const updatePanelPosition = () => {
@@ -969,6 +1060,13 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
               setShowPanel(false);
               setShowLyrics(true);
             }}
+            abLoop={abLoopState}
+            sentenceMode={sentenceMode}
+            onToggleSentenceMode={handleToggleSentenceMode}
+            onSetLoopStart={handleSetLoopStart}
+            onSetLoopEnd={handleSetLoopEnd}
+            onClearABLoop={handleClearABLoop}
+            onSetLoopCount={handleSetLoopCount}
           />
         </Popup>
       )}

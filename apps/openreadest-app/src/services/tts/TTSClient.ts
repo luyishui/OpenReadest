@@ -8,12 +8,22 @@ export interface TTSMessageEvent {
   mark?: string;
 }
 
+export interface TTSPlayOptions {
+  /** Stop after the first sentence mark (single-sentence practice / A-B loop). */
+  stopAfterFirstMark?: boolean;
+}
+
 export interface TTSClient {
   name: string;
   initialized: boolean;
   init(): Promise<boolean>;
   shutdown(): Promise<void>;
-  speak(ssml: string, signal: AbortSignal, preload?: boolean): AsyncIterable<TTSMessageEvent>;
+  speak(
+    ssml: string,
+    signal: AbortSignal,
+    preload?: boolean,
+    options?: TTSPlayOptions,
+  ): AsyncIterable<TTSMessageEvent>;
   pause(): Promise<boolean>;
   resume(): Promise<boolean>;
   stop(): Promise<void>;
@@ -24,6 +34,8 @@ export interface TTSClient {
   getAllVoices(): Promise<TTSVoice[]>;
   getVoices(lang: string): Promise<TTSVoicesGroup[]>;
   getGranularities(): TTSGranularity[];
+  /** Whether the client can drive word-level highlight updates while speaking. */
+  supportsWordBoundaries(): boolean;
   getVoiceId(): string;
   getSpeakingLang(): string;
 }

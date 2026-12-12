@@ -11,6 +11,8 @@ import { NativeTTSClient } from './NativeTTSClient';
 import { EdgeTTSClient } from './EdgeTTSClient';
 import { TTSUtils } from './TTSUtils';
 import { TTSClient } from './TTSClient';
+import { ABLoopController, ABLoopSnapshot } from './abLoop';
+import { computeWordOffsets, getTextSubRange, TTSWordOffset } from './wordHighlight';
 
 type TTSState =
   | 'stopped'
@@ -48,6 +50,20 @@ export class TTSController extends EventTarget {
   #lastMarkRange: Range | null = null;
   #currentSentenceIndex: number = -1;
   #state: TTSState = 'stopped';
+
+  readonly abLoop = new ABLoopController();
+  sentenceBySentence = false;
+  #sentencePausedIndex = -1;
+  // True when the current speak was started as a one-sentence chunk (sentence
+  // mode or an active A-B loop). Used to continue sentence-wise afterwards.
+  #speakOneSentence = false;
+
+  // Word-level highlight state for the currently spoken sentence.
+  #speakWordsArmed = false;
+  #speakWordBaseRange: Range | null = null;
+  #speakWordOffsets: (TTSWordOffset | null)[] = [];
+  #speakWordRanges: (Range | null | undefined)[] = [];
+  #suppressMarkHighlight = false;
 
   get state(): TTSState {
     return this.#state;
@@ -147,21 +163,31 @@ export class TTSController extends EventTarget {
     });
   }
 
+  #getVisibleRange(range: Range): Range | null {
+    const content = this.#getPrimaryContent();
+    if (!content?.doc || content.index !== this.#ttsSectionIndex) return null;
+    try {
+      // The active TTS document may have been created headlessly for a section
+      // transition; CFI round-trip anchors the range in the document the
+      // renderer is actually showing.
+      const cfi = this.view.getCFI(content.index ?? this.#ttsSectionIndex, range);
+      return this.view.resolveCFI(cfi).anchor(content.doc) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
   #getHighlighter() {
     return (range: Range) => {
+      if (this.#suppressMarkHighlight) return;
       const content = this.#getPrimaryContent();
       if (!content?.doc || content.index !== this.#ttsSectionIndex) return;
-      const { doc, index, overlayer } = content;
+      const visibleRange = this.#getVisibleRange(range);
+      if (!visibleRange) return;
       const { style, color } = this.options;
       try {
-        // The active TTS document may have been created headlessly for a
-        // section transition; CFI round-trip anchors the highlight in the
-        // document the renderer is actually showing.
-        const cfi = this.view.getCFI(index ?? this.#ttsSectionIndex, range);
-        const visibleRange = this.view.resolveCFI(cfi).anchor(doc);
-        if (!visibleRange) return;
-        overlayer?.remove(HIGHLIGHT_KEY);
-        overlayer?.add(HIGHLIGHT_KEY, visibleRange, Overlayer[style], { color });
+        content.overlayer?.remove(HIGHLIGHT_KEY);
+        content.overlayer?.add(HIGHLIGHT_KEY, visibleRange, Overlayer[style], { color });
       } catch (error) {
         console.warn('Failed to highlight TTS range:', error);
       }
@@ -193,9 +219,122 @@ export class TTSController extends EventTarget {
     this.view.tts = null;
   }
 
+  setSentenceBySentence(enabled: boolean) {
+    this.sentenceBySentence = enabled;
+    if (!enabled) this.#sentencePausedIndex = -1;
+  }
+
+  setABStart(): boolean {
+    const ok = this.abLoop.setStart(this.#currentSentenceIndex);
+    if (ok) this.#dispatchABLoopChange();
+    return ok;
+  }
+
+  setABEnd(): boolean {
+    const ok = this.abLoop.setEnd(this.#currentSentenceIndex);
+    if (ok) this.#dispatchABLoopChange();
+    return ok;
+  }
+
+  startABLoop(): boolean {
+    const ok = this.abLoop.startLooping();
+    if (!ok) return false;
+    this.#dispatchABLoopChange();
+    // Rebase immediately, even while playing: the in-flight block was not
+    // created with sentence scoping, so letting it finish would read past B
+    // before the first loop and consume a repeat from the counter.
+    if (this.abLoop.aIndex !== null) {
+      void this.#speakSentenceIndex(this.abLoop.aIndex);
+    }
+    return true;
+  }
+
+  setABLoopCount(maxLoops: number | null) {
+    this.abLoop.setMaxLoops(maxLoops);
+    this.#dispatchABLoopChange();
+  }
+
+  clearABLoop() {
+    this.abLoop.clear();
+    this.#dispatchABLoopChange();
+  }
+
+  getABLoopState(): ABLoopSnapshot {
+    return this.abLoop.snapshot();
+  }
+
+  #dispatchABLoopChange() {
+    this.dispatchEvent(new CustomEvent('tts-ab-loop-change', { detail: this.abLoop.snapshot() }));
+  }
+
+  /**
+   * Called by a TTS client when the spoken sentence starts. `words` are the
+   * words in playback order; an empty list falls back to sentence highlight.
+   */
+  prepareSpeakWords(words: string[]) {
+    if (!this.#speakWordsArmed) return;
+    const range = this.#getTts()?.getLastRange();
+    if (!range) return;
+
+    this.#speakWordBaseRange = range;
+    const offsets = computeWordOffsets(range.toString(), words);
+    this.#speakWordOffsets = offsets;
+    this.#speakWordRanges = [];
+    const firstMatched = offsets.findIndex((offset) => offset !== null);
+    if (words.length === 0 || firstMatched === -1) {
+      // The spoken text was rewritten by proofreading/preprocessing or does not
+      // map onto the rendered sentence: keep the sentence highlight instead of
+      // leaving a stale highlight from the previous sentence.
+      this.#getHighlighter()(range.cloneRange());
+      return;
+    }
+
+    this.dispatchSpeakWord(firstMatched);
+  }
+
+  dispatchSpeakWord(index: number) {
+    const base = this.#speakWordBaseRange;
+    if (!base) return;
+    let range = this.#speakWordRanges[index];
+    if (range === undefined) {
+      const offset = this.#speakWordOffsets[index];
+      range = offset ? getTextSubRange(base, offset.start, offset.end) : null;
+      this.#speakWordRanges[index] = range;
+    }
+    if (!range) return;
+
+    this.#getHighlighter()(range.cloneRange());
+    if (this.#attached) {
+      const visibleRange = this.#getVisibleRange(range);
+      if (visibleRange) {
+        this.dispatchEvent(new CustomEvent('tts-highlight-word', { detail: visibleRange }));
+      }
+    }
+  }
+
+  /** Restore the sentence highlight when a client cannot report word timing. */
+  cancelWordHighlight() {
+    const base = this.#speakWordBaseRange;
+    if (base) this.#getHighlighter()(base.cloneRange());
+  }
+
+  #resetSpeakWords() {
+    this.#speakWordsArmed = false;
+    this.#speakWordBaseRange = null;
+    this.#speakWordOffsets = [];
+    this.#speakWordRanges = [];
+    this.#suppressMarkHighlight = false;
+  }
+
   async #initTTSForSection(sectionIndex: number, doc?: Document): Promise<boolean> {
     const sections = this.view.book.sections;
     if (!sections || sectionIndex < 0 || sectionIndex >= sections.length) return false;
+
+    const previousLoopState = this.abLoop.state;
+    this.abLoop.onSectionChange(sectionIndex);
+    if (previousLoopState !== 'idle' && this.abLoop.state === 'idle') {
+      this.#dispatchABLoopChange();
+    }
 
     if (!doc) {
       const content = this.#getPrimaryContent();
@@ -312,6 +451,10 @@ export class TTSController extends EventTarget {
   /** Jump to and speak a sentence from the current section's lyric list. */
   async speakSentenceAt(index: number): Promise<boolean> {
     await this.initViewTTS();
+    return this.#speakSentenceIndex(index);
+  }
+
+  async #speakSentenceIndex(index: number): Promise<boolean> {
     this.getLyrics();
     const entry = this.#lyricsCache?.entries[index];
     const tts = this.#getTts();
@@ -369,8 +512,10 @@ export class TTSController extends EventTarget {
 
   async #speak(ssml: string | undefined | Promise<string>, oneTime = false) {
     await this.stop();
-    this.#currentSpeakAbortController = new AbortController();
-    const { signal } = this.#currentSpeakAbortController;
+    this.#sentencePausedIndex = -1;
+    const speakAbort = new AbortController();
+    this.#currentSpeakAbortController = speakAbort;
+    const { signal } = speakAbort;
 
     this.#currentSpeakPromise = new Promise(async (resolve, reject) => {
       try {
@@ -409,7 +554,12 @@ export class TTSController extends EventTarget {
           this.dispatchSpeakMark(marks[0]);
         }
         await this.preloadSSML(ssml, signal);
-        const iter = await this.ttsClient.speak(ssml, signal);
+        const oneSentence =
+          !oneTime && (this.sentenceBySentence || this.abLoop.state === 'looping');
+        this.#speakOneSentence = oneSentence;
+        const iter = await this.ttsClient.speak(ssml, signal, false, {
+          stopAfterFirstMark: oneSentence,
+        });
         let lastCode;
         for await (const { code } of iter) {
           if (signal.aborted) {
@@ -421,7 +571,7 @@ export class TTSController extends EventTarget {
 
         if (lastCode === 'end' && this.state === 'playing' && !oneTime) {
           resolve();
-          await this.forward();
+          await this.#handleSentenceEnd();
         }
         resolve();
       } catch (e) {
@@ -431,14 +581,72 @@ export class TTSController extends EventTarget {
           reject(e);
         }
       } finally {
-        if (this.#currentSpeakAbortController) {
-          this.#currentSpeakAbortController.abort();
+        // A newer speak may already own the slot (A-B loop / sentence mode
+        // restarts from inside this promise); never abort that one.
+        if (this.#currentSpeakAbortController === speakAbort) {
+          speakAbort.abort();
           this.#currentSpeakAbortController = null;
         }
       }
     });
 
     await this.#currentSpeakPromise.catch((e) => this.error(e));
+  }
+
+  async #handleSentenceEnd() {
+    const index = this.#currentSentenceIndex;
+    if (index < 0) {
+      await this.forward();
+      return;
+    }
+
+    const tick = this.abLoop.onSentenceCompleted(index);
+    if (tick === 'loop' && this.abLoop.aIndex !== null) {
+      if (await this.#speakSentenceIndex(this.abLoop.aIndex)) return;
+    }
+    if (tick === 'finished') {
+      this.#dispatchABLoopChange();
+    } else if (
+      this.abLoop.state === 'looping' &&
+      this.abLoop.bIndex !== null &&
+      index < this.abLoop.bIndex
+    ) {
+      if (await this.#speakSentenceIndex(index + 1)) return;
+    }
+
+    if (this.sentenceBySentence) {
+      this.#sentencePausedIndex = index;
+      this.state = 'stop-paused';
+      this.dispatchEvent(
+        new CustomEvent('tts-sentence-paused', { detail: { sentenceIndex: index } }),
+      );
+      return;
+    }
+    // The current chunk was sentence-scoped (A-B loop finished or was cleared
+    // mid-interval): continue at the next sentence, not the next paragraph.
+    if (this.#speakOneSentence) {
+      await this.#continueFromSentence(index);
+      return;
+    }
+    await this.forward();
+  }
+
+  /**
+   * Continue playback from `index + 1`, crossing into the next section when
+   * the current one is exhausted. Returns false after dispatching `tts-end`.
+   */
+  async #continueFromSentence(index: number): Promise<boolean> {
+    const lyrics = this.getLyrics();
+    if (lyrics && index + 1 < lyrics.sentences.length) {
+      return this.#speakSentenceIndex(index + 1);
+    }
+    if (await this.#gotoNextSection()) {
+      this.getLyrics();
+      if (await this.#speakSentenceIndex(0)) return true;
+    }
+    this.state = 'stopped';
+    this.dispatchEvent(new CustomEvent('tts-end'));
+    return false;
   }
 
   async speak(ssml: string | Promise<string>, oneTime = false) {
@@ -458,6 +666,12 @@ export class TTSController extends EventTarget {
 
   async start() {
     await this.initViewTTS();
+    if (this.#sentencePausedIndex >= 0) {
+      const index = this.#sentencePausedIndex;
+      this.#sentencePausedIndex = -1;
+      await this.#speakSentenceIndex(index);
+      return;
+    }
     const tts = this.#getTts();
     const ssml = this.state.includes('paused') ? tts?.resume() : tts?.start();
     if (this.state.includes('paused')) {
@@ -501,6 +715,14 @@ export class TTSController extends EventTarget {
   // goto previous mark/paragraph
   async backward(byMark = false) {
     await this.initViewTTS();
+    if (this.sentenceBySentence && this.state !== 'playing' && byMark) {
+      const lyrics = this.getLyrics();
+      const target = (lyrics?.currentIndex ?? 0) - 1;
+      if (lyrics && target >= 0 && target < lyrics.sentences.length) {
+        this.#sentencePausedIndex = -1;
+        if (await this.#speakSentenceIndex(target)) return;
+      }
+    }
     const tts = this.#getTts();
     if (this.state === 'playing') {
       await this.stop();
@@ -509,6 +731,7 @@ export class TTSController extends EventTarget {
     } else {
       await this.stop();
       this.state = 'backward-paused';
+      this.#sentencePausedIndex = -1;
       const ssml = byMark ? tts?.prevMark(true) : tts?.prev(true);
       this.#dispatchPausedNavigationMark(ssml);
     }
@@ -517,6 +740,21 @@ export class TTSController extends EventTarget {
   // goto next mark/paragraph
   async forward(byMark = false) {
     await this.initViewTTS();
+    if (this.sentenceBySentence && this.state !== 'playing' && byMark) {
+      const lyrics = this.getLyrics();
+      const current = lyrics?.currentIndex ?? -1;
+      const target = current + 1;
+      if (lyrics && target >= 0 && target < lyrics.sentences.length) {
+        this.#sentencePausedIndex = -1;
+        if (await this.#speakSentenceIndex(target)) return;
+      } else if (lyrics && current >= 0) {
+        // Last sentence of the section: sentence mode must advance into the
+        // next chapter instead of dead-ending on nextMark().
+        this.#sentencePausedIndex = -1;
+        await this.#continueFromSentence(current);
+        return;
+      }
+    }
     const tts = this.#getTts();
     if (this.state === 'playing') {
       await this.stop();
@@ -528,6 +766,7 @@ export class TTSController extends EventTarget {
     } else {
       await this.stop();
       this.state = 'forward-paused';
+      this.#sentencePausedIndex = -1;
       const ssml = byMark ? tts?.nextMark(true) : tts?.next(true);
       this.#dispatchPausedNavigationMark(ssml);
     }
@@ -611,7 +850,14 @@ export class TTSController extends EventTarget {
       return;
     }
 
+    this.#resetSpeakWords();
+    const supportsWords = this.ttsClient.supportsWordBoundaries?.() ?? false;
+    // Suppress the sentence flash when word-level updates are coming; the
+    // client draws the first word via prepareSpeakWords once audio starts.
+    this.#suppressMarkHighlight = supportsWords;
     const range = this.#getTts()?.setMark(mark.name);
+    this.#suppressMarkHighlight = false;
+    this.#speakWordsArmed = !!range;
     this.#lastMarkRange = range ?? null;
     let sentenceIndex = this.#currentSentenceIndex;
     if (this.#lyricsCache) {
@@ -662,6 +908,10 @@ export class TTSController extends EventTarget {
     this.#attached = false;
     this.#tts = null;
     this.#lyricsCache = null;
+    this.#resetSpeakWords();
+    this.abLoop.clear();
+    this.#sentencePausedIndex = -1;
+    this.#speakOneSentence = false;
     if (this.ttsWebClient.initialized) {
       await this.ttsWebClient.shutdown();
     }

@@ -314,9 +314,11 @@ export const useTtsPlayerStore = create<TTSPlayerState>((set, get) => ({
     if (session.controller.state === 'playing') return;
     set({ session: { ...session, status: 'playing' } });
     syncMediaPlaybackState(true);
-    if (session.controller.state.includes('paused')) {
+    if (session.controller.state === 'paused') {
       await session.controller.resume().catch((error) => console.error(error));
     } else {
+      // 'stop-paused' can mean the sentence-mode auto-pause; start() replays
+      // that sentence. Other paused variants resume from their cursor.
       await session.controller.start().catch((error) => console.error(error));
     }
   },

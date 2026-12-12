@@ -1,10 +1,11 @@
 import { getUserLocale } from '@/utils/misc';
-import { TTSClient, TTSMessageEvent } from './TTSClient';
+import { TTSClient, TTSMessageEvent, TTSPlayOptions } from './TTSClient';
 import { parseSSMLMarks } from '@/utils/ssml';
 import { TTSGranularity, TTSMark, TTSVoice, TTSVoicesGroup } from './types';
 import { WEB_SPEECH_BLACKLISTED_VOICES } from './TTSData';
 import { TTSController } from './TTSController';
 import { TTSUtils } from './TTSUtils';
+import { segmentWords, wordIndexAtChar } from './wordHighlight';
 
 interface TTSBoundaryEvent {
   type: 'boundary' | 'end' | 'error';
@@ -25,6 +26,13 @@ async function* speakWithMarks(
   setCurrentVoice: (voiceId: string) => void,
   setSpeakingLang: (lang: string) => void,
   dispatchSpeakMark: (mark: TTSMark) => void,
+  wordCallbacks: {
+    prepare: (words: string[]) => void;
+    dispatch: (index: number) => void;
+    cancel: () => void;
+    unavailable: () => void;
+  } | null,
+  stopAfterFirstMark: boolean,
 ) {
   const { marks } = parseSSMLMarks(ssml, primaryLang);
   const synth = window.speechSynthesis;
@@ -45,6 +53,33 @@ async function* speakWithMarks(
       setSpeakingLang(voiceLang);
     }
 
+    const words = wordCallbacks ? segmentWords(mark.text, voiceLang) : [];
+    let boundarySeen = false;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    if (wordCallbacks) {
+      wordCallbacks.prepare(words.map((word) => word.text));
+      utterance.onboundary = (event) => {
+        if (event.name && event.name !== 'word') return;
+        if (!boundarySeen) {
+          boundarySeen = true;
+          if (fallbackTimer) {
+            clearTimeout(fallbackTimer);
+            fallbackTimer = null;
+          }
+        }
+        const index = wordIndexAtChar(words, event.charIndex ?? 0);
+        if (index >= 0) wordCallbacks.dispatch(index);
+      };
+      // Some engines expose onboundary but never fire it; fall back to the
+      // sentence highlight instead of freezing on the first word.
+      fallbackTimer = setTimeout(() => {
+        if (!boundarySeen) {
+          wordCallbacks.cancel();
+          wordCallbacks.unavailable();
+        }
+      }, 800);
+    }
+
     yield {
       type: 'boundary',
       speaking: true,
@@ -63,9 +98,11 @@ async function* speakWithMarks(
 
       synth.speak(utterance);
     });
+    if (fallbackTimer) clearTimeout(fallbackTimer);
+    utterance.onboundary = null;
 
     yield result;
-    if (result.type === 'error') {
+    if (result.type === 'error' || stopAfterFirstMark) {
       break;
     }
   }
@@ -86,6 +123,9 @@ export class WebSpeechClient implements TTSClient {
   #currentVoiceId = '';
   #rate = 1.0;
   #pitch = 1.0;
+  #supportsWordBoundary =
+    typeof SpeechSynthesisUtterance !== 'undefined' &&
+    'onboundary' in SpeechSynthesisUtterance.prototype;
 
   #synth = window.speechSynthesis;
 
@@ -140,9 +180,21 @@ export class WebSpeechClient implements TTSClient {
     ssml: string,
     signal: AbortSignal,
     preload = false,
+    options?: TTSPlayOptions,
   ): AsyncGenerator<TTSMessageEvent> {
     // no need to preload for web speech
     if (preload) return;
+
+    const wordCallbacks = this.#supportsWordBoundary
+      ? {
+          prepare: (words: string[]) => this.controller?.prepareSpeakWords(words),
+          dispatch: (index: number) => this.controller?.dispatchSpeakWord(index),
+          cancel: () => this.controller?.cancelWordHighlight(),
+          unavailable: () => {
+            this.#supportsWordBoundary = false;
+          },
+        }
+      : null;
 
     for await (const ev of speakWithMarks(
       ssml,
@@ -153,6 +205,8 @@ export class WebSpeechClient implements TTSClient {
       (voiceId) => (this.#currentVoiceId = voiceId),
       (lang) => (this.#speakingLang = lang),
       (mark) => this.controller?.dispatchSpeakMark(mark),
+      wordCallbacks,
+      options?.stopAfterFirstMark ?? false,
     )) {
       if (signal.aborted) {
         console.log('TTS aborted');
@@ -266,9 +320,12 @@ export class WebSpeechClient implements TTSClient {
     return [voicesGroup];
   }
 
+  supportsWordBoundaries(): boolean {
+    return this.#supportsWordBoundary;
+  }
+
   getGranularities(): TTSGranularity[] {
-    // currently only support sentence boundary and disable word boundary as changing voice
-    // in the middle of speech is not possible for different granularities
+    // Synthesis stays sentence-level; word highlight is driven by onboundary.
     return ['sentence'];
   }
 

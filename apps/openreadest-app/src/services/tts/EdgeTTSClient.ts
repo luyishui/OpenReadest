@@ -1,11 +1,12 @@
 import { getUserLocale } from '@/utils/misc';
-import { TTSClient, TTSMessageEvent } from './TTSClient';
+import { TTSClient, TTSMessageEvent, TTSPlayOptions } from './TTSClient';
 import { EdgeSpeechTTS, EdgeTTSPayload, EDGE_TTS_PROTOCOL } from '@/libs/edgeTTS';
 import { TTSGranularity, TTSVoice, TTSVoicesGroup } from './types';
 import { AppService } from '@/types/system';
 import { parseSSMLMarks } from '@/utils/ssml';
 import { TTSController } from './TTSController';
 import { TTSUtils } from './TTSUtils';
+import { estimateSpeechDuration, segmentWords, wordIndexAtFraction } from './wordHighlight';
 
 export class EdgeTTSClient implements TTSClient {
   name = 'edge-tts';
@@ -26,6 +27,7 @@ export class EdgeTTSClient implements TTSClient {
   #pausedAt = 0;
   #startedAt = 0;
   #fadeCompensation: number | null = null;
+  #wordTrackingRafId: number | null = null;
 
   constructor(controller?: TTSController, appService?: AppService | null) {
     this.controller = controller;
@@ -73,8 +75,9 @@ export class EdgeTTSClient implements TTSClient {
     return defaultVoice?.id || this.#currentVoiceId || 'en-US-AriaNeural';
   };
 
-  async *speak(ssml: string, signal: AbortSignal, preload = false) {
+  async *speak(ssml: string, signal: AbortSignal, preload = false, options?: TTSPlayOptions) {
     const { marks } = parseSSMLMarks(ssml, this.#primaryLang);
+    const stopAfterFirstMark = options?.stopAfterFirstMark ?? false;
 
     if (preload) {
       // preload the first 2 marks immediately and the rest in the background
@@ -147,6 +150,7 @@ export class EdgeTTSClient implements TTSClient {
 
         const result = await new Promise<TTSMessageEvent>((resolve) => {
           const cleanUp = () => {
+            this.#stopWordTracking();
             audio.onended = null;
             audio.onerror = null;
             audio.src = '';
@@ -180,6 +184,7 @@ export class EdgeTTSClient implements TTSClient {
           if (!this.appService?.isLinuxApp) {
             audio.playbackRate = this.#rate;
           }
+          this.#startWordTracking(audio, mark.text, voiceLang);
           audio
             .play()
             .then(() => {
@@ -194,6 +199,7 @@ export class EdgeTTSClient implements TTSClient {
             });
         });
         yield result;
+        if (stopAfterFirstMark) break;
       } catch (error) {
         if (error instanceof Error && error.message === 'No audio data received.') {
           console.warn('No audio data received for:', mark.text);
@@ -211,6 +217,44 @@ export class EdgeTTSClient implements TTSClient {
       }
     }
     await this.stopInternal();
+  }
+
+  // Edge TTS audio is synthesized per sentence and the service already
+  // reports word boundaries, but the vendored transport discards metadata.
+  // Until that is plumbed through, estimate word progress from audio time so
+  // the word highlight still advances smoothly instead of staying frozen on
+  // the sentence's first word.
+  #startWordTracking(audio: HTMLAudioElement, text: string, lang: string) {
+    this.#stopWordTracking();
+    const controller = this.controller;
+    if (!controller) return;
+    const words = segmentWords(text, lang).map((word) => word.text);
+    controller.prepareSpeakWords(words);
+    if (words.length === 0 || typeof requestAnimationFrame !== 'function') return;
+
+    const estimate = estimateSpeechDuration(text, this.#rate);
+    let lastIndex = -1;
+    const tick = () => {
+      const duration =
+        Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : estimate;
+      const fraction = duration > 0 ? audio.currentTime / duration : 0;
+      const index = wordIndexAtFraction(words.length, fraction);
+      if (index !== lastIndex && index >= 0) {
+        lastIndex = index;
+        controller.dispatchSpeakWord(index);
+      }
+      this.#wordTrackingRafId = requestAnimationFrame(tick);
+    };
+    this.#wordTrackingRafId = requestAnimationFrame(tick);
+  }
+
+  #stopWordTracking() {
+    if (this.#wordTrackingRafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.#wordTrackingRafId);
+      }
+      this.#wordTrackingRafId = null;
+    }
   }
 
   async pause() {
@@ -251,6 +295,7 @@ export class EdgeTTSClient implements TTSClient {
   }
 
   private async stopInternal() {
+    this.#stopWordTracking();
     this.#isPlaying = false;
     this.#pausedAt = 0;
     this.#startedAt = 0;
@@ -307,6 +352,10 @@ export class EdgeTTSClient implements TTSClient {
 
   setPrimaryLang(lang: string) {
     this.#primaryLang = lang;
+  }
+
+  supportsWordBoundaries(): boolean {
+    return true;
   }
 
   getGranularities(): TTSGranularity[] {
